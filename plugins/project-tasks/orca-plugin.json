@@ -3,7 +3,13 @@
   "id": "project-tasks",
   "name": "Project Tasks",
   "version": "0.1.0",
-  "description": "轻量项目任务看板：按项目沉淀待办提示词，支持一键启动当前工作区 Chat（可配默认 Agent/模型/思考模式）或一键复制，三态纵向折叠与快捷勾选完成。",
+  "description": "轻量项目任务看板：按项目沉淀待办提示词，支持置顶、一键启动当前工作区 Chat（可配默认 Agent/模型/思考模式）或一键复制，三态纵向折叠与快捷勾选完成。",
+  "author": {
+    "name": "Bjorne1",
+    "url": "https://github.com/Bjorne1"
+  },
+  "repository": "https://github.com/Bjorne1/wcs-paseo-plugin",
+  "license": "MIT",
   "engines": {
     "orca": ">=1.4.291"
   },
