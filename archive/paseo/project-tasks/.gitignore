@@ -1,8 +1,0 @@
-node_modules/
-bin/
-preview/dist/
-artifacts/
-test-results/
-playwright-report/
-coverage/
-*.log

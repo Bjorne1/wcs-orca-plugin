@@ -1,5 +1,0 @@
-$launch = "2026-10-27"
-Card("Pick a launch date", [
-  DateInput($launch, label: "Launch"),
-  Button("Schedule for " + $launch, Send("Schedule the launch for " + $launch), variant: "primary")
-])

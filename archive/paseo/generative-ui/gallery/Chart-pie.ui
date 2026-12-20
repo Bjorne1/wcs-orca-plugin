@@ -1,3 +1,0 @@
-Card("Where the time goes", [
-  Chart("pie", ["Coding", "Meetings", "Review", "Email"], [20, 12, 6, 4], unit: "h")
-])
