@@ -1,0 +1,52 @@
+{
+  "catalogVersion": 2,
+  "name": "WCS Orca Plugins",
+  "owner": "Bjorne1",
+  "plugins": [
+    {
+      "id": "bjorne1.project-tasks",
+      "source": {
+        "kind": "git",
+        "url": "https://github.com/Bjorne1/wcs-paseo-plugin.git",
+        "ref": "main",
+        "path": "plugins/project-tasks"
+      },
+      "description": "轻量项目任务看板：按项目沉淀待办提示词，支持置顶、一键启动当前工作区 Chat（可配默认 Agent/模型/思考模式）或一键复制，三态纵向折叠与快捷勾选完成。",
+      "categories": [
+        "productivity"
+      ],
+      "releases": [
+        {
+          "version": "0.1.0",
+          "commit": "e9b02b8f41f6bacc9b53c75f0256d4b4d1215e4e",
+          "contentHash": "d76fbeba409d0f69ff5d5954f5892c1930248b4893a652dd23cb92914c6aa293",
+          "execution": "trusted-worker",
+          "minimumOrca": "1.4.291",
+          "name": "Project Tasks",
+          "contributes": [
+            {
+              "kind": "panels",
+              "name": "任务看板"
+            },
+            {
+              "kind": "events",
+              "name": "workspace.changed"
+            },
+            {
+              "kind": "events",
+              "name": "workspace.created"
+            },
+            {
+              "kind": "events",
+              "name": "workspace.removed"
+            }
+          ],
+          "capabilities": [
+            "storage:own",
+            "workspace:read"
+          ]
+        }
+      ]
+    }
+  ]
+}
