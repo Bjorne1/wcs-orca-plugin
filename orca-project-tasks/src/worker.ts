@@ -1,0 +1,481 @@
+import { randomUUID } from 'node:crypto'
+import type { OrcaWorkerApi } from 'orca/worker'
+import {
+  defaultCliRunner,
+  launchAgentChat,
+  listAgentModels,
+  listInstalledAgents,
+  type CliRunner
+} from './orca-cli'
+import {
+  LAUNCH_DEFAULTS_KEY,
+  TASK_STORAGE_KEY,
+  UI_PREFS_KEY,
+  clearDoneTasks,
+  createTask,
+  deleteTask,
+  launchPromptText,
+  normalizeLaunchDefaults,
+  normalizeStoredTasks,
+  normalizeUiPrefs,
+  reorderTask,
+  updateTask
+} from './store'
+import {
+  INBOX_PROJECT_ID,
+  type ActiveContext,
+  type InstalledAgent,
+  type LaunchCatalog,
+  type LaunchDefaults,
+  type ModelOption,
+  type ProjectSummary,
+  type TaskItem,
+  type UiPrefs
+} from './types'
+import './protocol'
+
+let cliRunner: CliRunner = defaultCliRunner
+
+export function setCliRunnerForTests(runner: CliRunner): void {
+  cliRunner = runner
+}
+
+export function resetCliRunnerForTests(): void {
+  cliRunner = defaultCliRunner
+}
+
+function normalizePath(p: string | null | undefined): string {
+  if (!p) return ''
+  return p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+}
+
+function pathMatchesProject(workspacePath: string, projectPath: string): boolean {
+  const ws = normalizePath(workspacePath)
+  const proj = normalizePath(projectPath)
+  if (!ws || !proj) return false
+  return ws === proj || ws.startsWith(`${proj}/`)
+}
+
+async function resolveProjectsAndContext(orca: OrcaWorkerApi): Promise<{
+  context: ActiveContext
+  projects: ProjectSummary[]
+}> {
+  const [rawContext, rawWorkspaces, rawProjects] = await Promise.all([
+    orca.host.call('workspace.readContext').catch(() => null),
+    orca.host.call('workspace.list').catch(() => ({ workspaces: [], truncated: false })),
+    orca.host.call('project.list').catch(() => ({ projects: [], truncated: false }))
+  ])
+
+  const projects: ProjectSummary[] = (rawProjects.projects ?? [])
+    .filter((p) => !p.hidden)
+    .map((p) => ({
+      id: p.id,
+      name: p.name,
+      path: p.path,
+      kind: p.kind
+    }))
+
+  const projectById = new Map(projects.map((p) => [p.id, p]))
+  const workspaces = rawWorkspaces.workspaces ?? []
+
+  if (!rawContext) {
+    return {
+      context: {
+        workspaceId: null,
+        workspacePath: null,
+        workspaceName: null,
+        branch: null,
+        projectId: null,
+        projectName: null
+      },
+      projects
+    }
+  }
+
+  const matchedWs =
+    (rawContext.workspaceId ? workspaces.find((w) => w.id === rawContext.workspaceId) : undefined) ??
+    workspaces.find(
+      (w) =>
+        w.name === rawContext.displayName &&
+        (!rawContext.branch || !w.branch || w.branch === rawContext.branch)
+    )
+
+  let projectId: string | null = null
+  let projectName: string | null = null
+
+  if (matchedWs?.projectId) {
+    projectId = matchedWs.projectId
+    projectName = projectById.get(matchedWs.projectId)?.name ?? matchedWs.project ?? matchedWs.name
+    if (!projectById.has(projectId)) {
+      projects.push({
+        id: projectId,
+        name: projectName,
+        path: matchedWs.path,
+        kind: matchedWs.kind === 'folder' ? 'folder' : 'git'
+      })
+    }
+  } else if (matchedWs?.path) {
+    const byPath = projects.find((p) => pathMatchesProject(matchedWs.path, p.path))
+    if (byPath) {
+      projectId = byPath.id
+      projectName = byPath.name
+    } else {
+      projectId = matchedWs.id
+      projectName = matchedWs.project ?? matchedWs.name
+      projects.push({
+        id: projectId,
+        name: projectName,
+        path: matchedWs.path,
+        kind: matchedWs.kind === 'folder' ? 'folder' : 'git'
+      })
+    }
+  } else if (rawContext.workspaceId) {
+    projectId = rawContext.workspaceId
+    projectName = rawContext.displayName
+  }
+
+  return {
+    context: {
+      workspaceId: rawContext.workspaceId ?? matchedWs?.id ?? null,
+      workspacePath: matchedWs?.path ?? null,
+      workspaceName: rawContext.displayName || matchedWs?.name || null,
+      branch: rawContext.branch || matchedWs?.branch || null,
+      projectId,
+      projectName
+    },
+    projects
+  }
+}
+
+function worktreeSelectorFromContext(context: ActiveContext): string | undefined {
+  const id = context.workspaceId?.trim()
+  if (
+    id &&
+    (id.startsWith('identity:') ||
+      id.startsWith('folder:') ||
+      id.startsWith('id:') ||
+      id.startsWith('path:'))
+  ) {
+    return id
+  }
+  if (context.workspacePath?.trim()) {
+    return `path:${context.workspacePath.trim()}`
+  }
+  return undefined
+}
+
+export default function activate(orca: OrcaWorkerApi): void {
+  let writeChain = Promise.resolve()
+
+  function serialized<T>(fn: () => Promise<T>): Promise<T> {
+    const run = writeChain.then(fn, fn)
+    writeChain = run.then(
+      () => undefined,
+      () => undefined
+    )
+    return run
+  }
+
+  async function readTasks(): Promise<TaskItem[]> {
+    const raw = await orca.storage.get(TASK_STORAGE_KEY)
+    return normalizeStoredTasks(raw)
+  }
+
+  async function writeTasks(tasks: TaskItem[]): Promise<void> {
+    await orca.storage.set(TASK_STORAGE_KEY, {
+      version: 1,
+      tasks: tasks as unknown as import('orca/worker').JsonValue
+    })
+  }
+
+  async function readLaunchDefaults(): Promise<LaunchDefaults> {
+    return normalizeLaunchDefaults(await orca.storage.get(LAUNCH_DEFAULTS_KEY))
+  }
+
+  async function readUiPrefs(): Promise<UiPrefs> {
+    return normalizeUiPrefs(await orca.storage.get(UI_PREFS_KEY))
+  }
+
+  let cachedAgents: InstalledAgent[] | null = null
+  const cachedModels = new Map<string, ModelOption[]>()
+
+  async function getLaunchCatalog(
+    requestedAgent?: string,
+    refresh?: boolean,
+    signal?: AbortSignal
+  ): Promise<LaunchCatalog> {
+    const defaults = await readLaunchDefaults()
+    let agents: InstalledAgent[]
+    try {
+      if (!cachedAgents || refresh) {
+        cachedAgents = await listInstalledAgents(cliRunner, signal)
+      }
+      agents = cachedAgents
+    } catch (err) {
+      return {
+        available: false,
+        error: err instanceof Error ? err.message : String(err),
+        agents: [],
+        selectedAgent: requestedAgent || defaults.agent || '',
+        models: [],
+        modelsError: null
+      }
+    }
+
+    const fallbackAgent =
+      agents.find((a) => a.isDefault)?.id ?? agents[0]?.id ?? ''
+    const selectedAgent =
+      (requestedAgent && agents.some((a) => a.id === requestedAgent) ? requestedAgent : '') ||
+      (defaults.agent && agents.some((a) => a.id === defaults.agent) ? defaults.agent : '') ||
+      fallbackAgent
+
+    if (!selectedAgent) {
+      return {
+        available: true,
+        error: null,
+        agents,
+        selectedAgent: '',
+        models: [],
+        modelsError: null
+      }
+    }
+
+    let models: ModelOption[] = []
+    let modelsError: string | null = null
+    try {
+      const { context } = await resolveProjectsAndContext(orca)
+      const worktreeSelector = worktreeSelectorFromContext(context)
+      const cacheKey = `${selectedAgent}::${worktreeSelector ?? 'host'}`
+      if (!cachedModels.has(cacheKey) || refresh) {
+        const fetched = await listAgentModels(selectedAgent, {
+          worktreeSelector,
+          runner: cliRunner,
+          signal
+        })
+        cachedModels.set(cacheKey, fetched)
+      }
+      models = cachedModels.get(cacheKey) ?? []
+    } catch (err) {
+      modelsError = err instanceof Error ? err.message : String(err)
+    }
+
+    return {
+      available: true,
+      error: null,
+      agents,
+      selectedAgent,
+      models,
+      modelsError
+    }
+  }
+
+  async function broadcastContext(): Promise<void> {
+    const { context, projects } = await resolveProjectsAndContext(orca)
+    orca.panels.post('context.changed', { context, projects })
+  }
+
+  orca.events.on('workspace.changed', async () => {
+    await broadcastContext()
+  })
+  orca.events.on('workspace.created', async () => {
+    await broadcastContext()
+  })
+  orca.events.on('workspace.removed', async () => {
+    await broadcastContext()
+  })
+
+  orca.panels.handle('board.get', async () => {
+    const [{ context, projects }, tasks, launchDefaults, uiPrefs] = await Promise.all([
+      resolveProjectsAndContext(orca),
+      readTasks(),
+      readLaunchDefaults(),
+      readUiPrefs()
+    ])
+    return { context, projects, tasks, launchDefaults, uiPrefs }
+  })
+
+  orca.panels.handle('tasks.create', (input) =>
+    serialized(async () => {
+      const current = await readTasks()
+      const projectId = input.projectId?.trim() || INBOX_PROJECT_ID
+      const { task, tasks } = createTask(current, {
+        id: randomUUID(),
+        projectId,
+        title: input.title,
+        prompt: input.prompt,
+        placement: input.placement
+      })
+      await writeTasks(tasks)
+      orca.panels.post('board.changed', { tasks })
+      return { task, tasks }
+    })
+  )
+
+  orca.panels.handle('tasks.update', (input) =>
+    serialized(async () => {
+      const current = await readTasks()
+      const { task, tasks } = updateTask(current, input)
+      await writeTasks(tasks)
+      orca.panels.post('board.changed', { tasks })
+      return { task, tasks }
+    })
+  )
+
+  orca.panels.handle('tasks.delete', (input) =>
+    serialized(async () => {
+      const current = await readTasks()
+      const tasks = deleteTask(current, input.id)
+      await writeTasks(tasks)
+      orca.panels.post('board.changed', { tasks })
+      return { tasks }
+    })
+  )
+
+  orca.panels.handle('tasks.reorder', (input) =>
+    serialized(async () => {
+      const current = await readTasks()
+      const { task, tasks } = reorderTask(current, input)
+      await writeTasks(tasks)
+      orca.panels.post('board.changed', { tasks })
+      return { task, tasks }
+    })
+  )
+
+  orca.panels.handle('tasks.clearDone', (input) =>
+    serialized(async () => {
+      const current = await readTasks()
+      const { removed, tasks } = clearDoneTasks(current, input.projectId)
+      if (removed > 0) {
+        await writeTasks(tasks)
+        orca.panels.post('board.changed', { tasks })
+      }
+      return { removed, tasks }
+    })
+  )
+
+  orca.panels.handle('launch.catalog', async (input, { signal }) => {
+    return getLaunchCatalog(input?.agent, input?.refresh, signal)
+  })
+
+  orca.panels.handle('launch.saveDefaults', (input) =>
+    serialized(async () => {
+      const next = normalizeLaunchDefaults(input)
+      await orca.storage.set(LAUNCH_DEFAULTS_KEY, next as unknown as import('orca/worker').JsonValue)
+      orca.panels.post('launchDefaults.changed', next)
+      return next
+    })
+  )
+
+  orca.panels.handle('ui.savePrefs', (input) =>
+    serialized(async () => {
+      const current = await readUiPrefs()
+      const next = normalizeUiPrefs({
+        filter: input.filter ?? current.filter,
+        collapsed: {
+          ...current.collapsed,
+          ...(input.collapsed ?? {})
+        }
+      })
+      await orca.storage.set(UI_PREFS_KEY, next as unknown as import('orca/worker').JsonValue)
+      orca.panels.post('uiPrefs.changed', next)
+      return next
+    })
+  )
+
+  orca.panels.handle('tasks.launch', async (input, { signal }) => {
+    const [tasks, defaults, { context }] = await Promise.all([
+      readTasks(),
+      readLaunchDefaults(),
+      resolveProjectsAndContext(orca)
+    ])
+    const task = tasks.find((t) => t.id === input.id)
+    if (!task) {
+      return { ok: false, error: '找不到该任务，可能已被删除。' }
+    }
+    const prompt = launchPromptText(task)
+    if (!prompt) {
+      return { ok: false, error: '任务提示词为空，无法启动。' }
+    }
+
+    let agent = (input.agent ?? defaults.agent ?? '').trim()
+    let model = (input.model ?? defaults.model ?? '').trim()
+    const effort = (input.effort ?? defaults.effort ?? '').trim()
+
+    if (!agent || (effort && !model)) {
+      const catalog = await getLaunchCatalog(agent || undefined, false, signal)
+      if (!agent) {
+        agent = catalog.selectedAgent
+      }
+      // `orca agent launch` requires `--model` whenever `--effort` is passed.
+      if (effort && !model) {
+        const defaultModel = catalog.models.find((m) => m.isDefault) ?? catalog.models[0]
+        if (defaultModel) {
+          model = defaultModel.id
+        }
+      }
+    }
+
+    if (!agent) {
+      return {
+        ok: false,
+        error: '未检测到可用的本地 Agent，请先确认已安装 Claude/Codex，或直接使用「复制」按钮。'
+      }
+    }
+
+    const worktreeSelector = worktreeSelectorFromContext(context)
+    if (!worktreeSelector) {
+      return {
+        ok: false,
+        error: '当前没有聚焦的工作区，请先点选一个项目工作区后再启动，或直接点击「复制」。'
+      }
+    }
+    const launched = await launchAgentChat(
+      {
+        agent,
+        prompt,
+        worktreeSelector,
+        model: model || undefined,
+        effort: model && effort ? effort : undefined,
+        focus: true
+      },
+      { runner: cliRunner, signal }
+    )
+
+    if (!launched.ok) {
+      orca.log(`tasks.launch failed (${agent}): ${launched.error ?? 'unknown error'}`)
+      return {
+        ok: false,
+        error: launched.error || '启动 Chat 失败，可直接点击「复制」手动粘贴发送。'
+      }
+    }
+
+    const saved = await serialized(async () => {
+      const latest = await readTasks()
+      const currentTask = latest.find((t) => t.id === input.id)
+      if (!currentTask) return null
+      const result = updateTask(latest, {
+        id: currentTask.id,
+        status: 'doing',
+        lastLaunch: {
+          agent,
+          model: model || null,
+          effort: model && effort ? effort : null,
+          at: Date.now(),
+          surface: launched.surface,
+          sessionId: launched.sessionId
+        }
+      })
+      await writeTasks(result.tasks)
+      orca.panels.post('board.changed', { tasks: result.tasks })
+      return result
+    })
+
+    return {
+      ok: true,
+      task: saved?.task,
+      tasks: saved?.tasks,
+      surface: launched.surface,
+      sessionId: launched.sessionId
+    }
+  })
+}

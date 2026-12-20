@@ -1,0 +1,408 @@
+import {
+  ALL_PROJECTS_ID,
+  DEFAULT_LAUNCH_DEFAULTS,
+  DEFAULT_UI_PREFS,
+  INBOX_PROJECT_ID,
+  type LaunchDefaults,
+  type StatusFilter,
+  type TaskItem,
+  type TaskLaunchInfo,
+  type TaskStatus,
+  type UiPrefs
+} from './types'
+
+export const TASK_STORAGE_KEY = 'tasks:v1'
+export const LAUNCH_DEFAULTS_KEY = 'launch-defaults:v1'
+export const UI_PREFS_KEY = 'ui-prefs:v1'
+
+export const MAX_TITLE_LENGTH = 160
+export const MAX_PROMPT_LENGTH = 32000
+
+const VALID_STATUSES = new Set<TaskStatus>(['todo', 'doing', 'done'])
+const VALID_FILTERS = new Set<StatusFilter>(['all', 'todo', 'doing', 'done'])
+
+export function isTaskStatus(value: unknown): value is TaskStatus {
+  return typeof value === 'string' && VALID_STATUSES.has(value as TaskStatus)
+}
+
+export function displayTitle(task: Pick<TaskItem, 'title' | 'prompt'>): string {
+  const title = task.title.trim()
+  if (title) return title
+  const firstLine = task.prompt
+    .trim()
+    .split(/\r?\n/, 1)[0]
+    ?.trim()
+  if (firstLine) return firstLine.slice(0, MAX_TITLE_LENGTH)
+  return '未命名任务'
+}
+
+export function launchPromptText(task: Pick<TaskItem, 'title' | 'prompt'>): string {
+  const prompt = task.prompt.trim()
+  if (prompt) return prompt
+  return task.title.trim()
+}
+
+export function normalizeStoredTasks(raw: unknown): TaskItem[] {
+  const list = Array.isArray(raw)
+    ? raw
+    : raw && typeof raw === 'object' && Array.isArray((raw as { tasks?: unknown }).tasks)
+      ? (raw as { tasks: unknown[] }).tasks
+      : []
+
+  const result: TaskItem[] = []
+  const seen = new Set<string>()
+  for (const entry of list) {
+    if (!entry || typeof entry !== 'object') continue
+    const obj = entry as Record<string, unknown>
+    const id = typeof obj.id === 'string' && obj.id.trim() ? obj.id.trim() : ''
+    if (!id || seen.has(id)) continue
+    const title = typeof obj.title === 'string' ? obj.title.trim().slice(0, MAX_TITLE_LENGTH) : ''
+    const prompt = typeof obj.prompt === 'string' ? obj.prompt.slice(0, MAX_PROMPT_LENGTH) : ''
+    if (!title && !prompt.trim()) continue
+    seen.add(id)
+    const status: TaskStatus = isTaskStatus(obj.status) ? obj.status : 'todo'
+    const projectId =
+      typeof obj.projectId === 'string' && obj.projectId.trim()
+        ? obj.projectId.trim()
+        : INBOX_PROJECT_ID
+    const now = Date.now()
+    const createdAt = typeof obj.createdAt === 'number' && Number.isFinite(obj.createdAt) ? obj.createdAt : now
+    const updatedAt = typeof obj.updatedAt === 'number' && Number.isFinite(obj.updatedAt) ? obj.updatedAt : createdAt
+    const order = typeof obj.order === 'number' && Number.isFinite(obj.order) ? obj.order : result.length
+    const startedAt = typeof obj.startedAt === 'number' && Number.isFinite(obj.startedAt) ? obj.startedAt : null
+    const completedAt = typeof obj.completedAt === 'number' && Number.isFinite(obj.completedAt) ? obj.completedAt : null
+
+    let lastLaunch: TaskLaunchInfo | null = null
+    if (obj.lastLaunch && typeof obj.lastLaunch === 'object') {
+      const l = obj.lastLaunch as Record<string, unknown>
+      if (typeof l.agent === 'string' && l.agent.trim()) {
+        lastLaunch = {
+          agent: l.agent.trim(),
+          model: typeof l.model === 'string' ? l.model : null,
+          effort: typeof l.effort === 'string' ? l.effort : null,
+          at: typeof l.at === 'number' && Number.isFinite(l.at) ? l.at : updatedAt,
+          surface: typeof l.surface === 'string' ? l.surface : null,
+          sessionId: typeof l.sessionId === 'string' ? l.sessionId : null
+        }
+      }
+    }
+
+    result.push({
+      id,
+      projectId,
+      title,
+      prompt,
+      status,
+      pinned: Boolean(obj.pinned),
+      order,
+      createdAt,
+      updatedAt,
+      startedAt,
+      completedAt,
+      lastLaunch
+    })
+  }
+  return sortTasks(result)
+}
+
+export function normalizeLaunchDefaults(raw: unknown): LaunchDefaults {
+  if (!raw || typeof raw !== 'object') return { ...DEFAULT_LAUNCH_DEFAULTS }
+  const obj = raw as Record<string, unknown>
+  return {
+    agent: typeof obj.agent === 'string' ? obj.agent.trim() : '',
+    model: typeof obj.model === 'string' ? obj.model.trim() : '',
+    effort: typeof obj.effort === 'string' ? obj.effort.trim() : ''
+  }
+}
+
+export function normalizeUiPrefs(raw: unknown): UiPrefs {
+  if (!raw || typeof raw !== 'object') {
+    return {
+      filter: DEFAULT_UI_PREFS.filter,
+      collapsed: { ...DEFAULT_UI_PREFS.collapsed }
+    }
+  }
+  const obj = raw as Record<string, unknown>
+  const filter: StatusFilter =
+    typeof obj.filter === 'string' && VALID_FILTERS.has(obj.filter as StatusFilter)
+      ? (obj.filter as StatusFilter)
+      : DEFAULT_UI_PREFS.filter
+  const c = obj.collapsed && typeof obj.collapsed === 'object' ? (obj.collapsed as Record<string, unknown>) : {}
+  return {
+    filter,
+    collapsed: {
+      todo: typeof c.todo === 'boolean' ? c.todo : DEFAULT_UI_PREFS.collapsed.todo,
+      doing: typeof c.doing === 'boolean' ? c.doing : DEFAULT_UI_PREFS.collapsed.doing,
+      done: typeof c.done === 'boolean' ? c.done : DEFAULT_UI_PREFS.collapsed.done
+    }
+  }
+}
+
+const STATUS_RANK: Record<TaskStatus, number> = { todo: 0, doing: 1, done: 2 }
+
+export function sortTasks(tasks: readonly TaskItem[]): TaskItem[] {
+  return [...tasks].sort((a, b) => {
+    if (a.projectId !== b.projectId) return a.projectId.localeCompare(b.projectId)
+    if (a.status !== b.status) return STATUS_RANK[a.status] - STATUS_RANK[b.status]
+    if (a.status === 'todo' && a.pinned !== b.pinned) return a.pinned ? -1 : 1
+    if (a.order !== b.order) return a.order - b.order
+    return b.updatedAt - a.updatedAt
+  })
+}
+
+function compareInBucket(a: TaskItem, b: TaskItem): number {
+  if (a.status === 'todo' && a.pinned !== b.pinned) return a.pinned ? -1 : 1
+  if (a.order !== b.order) return a.order - b.order
+  return b.updatedAt - a.updatedAt
+}
+
+function reindexBucket(tasks: TaskItem[], projectId: string, status: TaskStatus): TaskItem[] {
+  const bucket = tasks
+    .filter((t) => t.projectId === projectId && t.status === status)
+    .sort(compareInBucket)
+  const orderMap = new Map<string, number>()
+  bucket.forEach((item, index) => orderMap.set(item.id, index))
+  return tasks.map((t) => {
+    const nextOrder = orderMap.get(t.id)
+    return nextOrder === undefined || nextOrder === t.order ? t : { ...t, order: nextOrder }
+  })
+}
+
+export function createTask(
+  tasks: readonly TaskItem[],
+  input: {
+    id: string
+    projectId: string
+    title?: string
+    prompt: string
+    placement?: 'top' | 'bottom'
+    now?: number
+  }
+): { task: TaskItem; tasks: TaskItem[] } {
+  const title = (input.title ?? '').trim().slice(0, MAX_TITLE_LENGTH)
+  const prompt = input.prompt.slice(0, MAX_PROMPT_LENGTH)
+  if (!title && !prompt.trim()) {
+    throw Object.assign(new Error('任务提示词不能为空'), { code: 'invalid_params' })
+  }
+  const projectId = input.projectId.trim() || INBOX_PROJECT_ID
+  const now = input.now ?? Date.now()
+  const placement = input.placement ?? 'top'
+
+  const existingUnpinnedTodo = tasks
+    .filter((t) => t.projectId === projectId && t.status === 'todo' && !t.pinned)
+    .sort((a, b) => a.order - b.order)
+
+  const order =
+    placement === 'top'
+      ? (existingUnpinnedTodo[0]?.order ?? 0) - 1
+      : (existingUnpinnedTodo[existingUnpinnedTodo.length - 1]?.order ?? -1) + 1
+
+  const task: TaskItem = {
+    id: input.id,
+    projectId,
+    title,
+    prompt,
+    status: 'todo',
+    pinned: false,
+    order,
+    createdAt: now,
+    updatedAt: now,
+    startedAt: null,
+    completedAt: null,
+    lastLaunch: null
+  }
+
+  const next = reindexBucket([...tasks, task], projectId, 'todo')
+  const saved = next.find((t) => t.id === task.id) ?? task
+  return { task: saved, tasks: sortTasks(next) }
+}
+
+export function updateTask(
+  tasks: readonly TaskItem[],
+  input: {
+    id: string
+    title?: string
+    prompt?: string
+    status?: TaskStatus
+    pinned?: boolean
+    projectId?: string
+    lastLaunch?: TaskLaunchInfo | null
+    now?: number
+  }
+): { task: TaskItem; tasks: TaskItem[] } {
+  const existing = tasks.find((t) => t.id === input.id)
+  if (!existing) {
+    throw Object.assign(new Error('任务不存在'), { code: 'invalid_params' })
+  }
+
+  const now = input.now ?? Date.now()
+  const nextTitle = input.title !== undefined ? input.title.trim().slice(0, MAX_TITLE_LENGTH) : existing.title
+  const nextPrompt = input.prompt !== undefined ? input.prompt.slice(0, MAX_PROMPT_LENGTH) : existing.prompt
+  if (!nextTitle && !nextPrompt.trim()) {
+    throw Object.assign(new Error('任务标题和提示词不能同时为空'), { code: 'invalid_params' })
+  }
+
+  const nextProjectId = input.projectId !== undefined && input.projectId.trim() ? input.projectId.trim() : existing.projectId
+  const nextStatus = input.status ?? existing.status
+  const nextPinned = input.pinned !== undefined ? Boolean(input.pinned) : existing.pinned
+  const bucketChanged = nextStatus !== existing.status || nextProjectId !== existing.projectId
+  const pinChanged = nextPinned !== existing.pinned
+
+  let nextOrder = existing.order
+  if (bucketChanged) {
+    const targetBucket = tasks
+      .filter(
+        (t) =>
+          t.id !== existing.id &&
+          t.projectId === nextProjectId &&
+          t.status === nextStatus &&
+          (nextStatus !== 'todo' || t.pinned === nextPinned)
+      )
+      .sort((a, b) => a.order - b.order)
+    nextOrder = (targetBucket[0]?.order ?? 0) - 1
+  } else if (pinChanged && nextStatus === 'todo') {
+    const samePinGroup = tasks
+      .filter((t) => t.id !== existing.id && t.projectId === nextProjectId && t.status === 'todo' && t.pinned === nextPinned)
+      .sort((a, b) => a.order - b.order)
+    nextOrder = (samePinGroup[0]?.order ?? 0) - 1
+  }
+
+  let startedAt = existing.startedAt ?? null
+  let completedAt = existing.completedAt ?? null
+  if (nextStatus !== existing.status) {
+    if (nextStatus === 'doing') {
+      startedAt = now
+      completedAt = null
+    } else if (nextStatus === 'done') {
+      completedAt = now
+    } else if (nextStatus === 'todo') {
+      completedAt = null
+    }
+  }
+
+  const updated: TaskItem = {
+    ...existing,
+    projectId: nextProjectId,
+    title: nextTitle,
+    prompt: nextPrompt,
+    status: nextStatus,
+    pinned: nextPinned,
+    order: nextOrder,
+    updatedAt: now,
+    startedAt,
+    completedAt,
+    lastLaunch: input.lastLaunch !== undefined ? input.lastLaunch : existing.lastLaunch ?? null
+  }
+
+  let next = tasks.map((t) => (t.id === existing.id ? updated : t))
+  if (bucketChanged) {
+    next = reindexBucket(next, existing.projectId, existing.status)
+    next = reindexBucket(next, nextProjectId, nextStatus)
+  } else if (pinChanged) {
+    next = reindexBucket(next, nextProjectId, nextStatus)
+  }
+
+  const saved = next.find((t) => t.id === existing.id) ?? updated
+  return { task: saved, tasks: sortTasks(next) }
+}
+
+export function deleteTask(tasks: readonly TaskItem[], id: string): TaskItem[] {
+  const existing = tasks.find((t) => t.id === id)
+  if (!existing) return [...tasks]
+  const remaining = tasks.filter((t) => t.id !== id)
+  return sortTasks(reindexBucket(remaining, existing.projectId, existing.status))
+}
+
+export function reorderTask(
+  tasks: readonly TaskItem[],
+  input: {
+    id: string
+    targetStatus: TaskStatus
+    targetIndex: number
+    pinned?: boolean
+    now?: number
+  }
+): { task: TaskItem; tasks: TaskItem[] } {
+  const existing = tasks.find((t) => t.id === input.id)
+  if (!existing) {
+    throw Object.assign(new Error('任务不存在'), { code: 'invalid_params' })
+  }
+
+  const now = input.now ?? Date.now()
+  const statusChanged = existing.status !== input.targetStatus
+
+  let startedAt = existing.startedAt ?? null
+  let completedAt = existing.completedAt ?? null
+  if (statusChanged) {
+    if (input.targetStatus === 'doing') {
+      startedAt = now
+      completedAt = null
+    } else if (input.targetStatus === 'done') {
+      completedAt = now
+    } else {
+      completedAt = null
+    }
+  }
+
+  const targetList = tasks
+    .filter((t) => t.id !== existing.id && t.projectId === existing.projectId && t.status === input.targetStatus)
+    .sort(compareInBucket)
+
+  const clampedIndex = Math.max(0, Math.min(targetList.length, Math.trunc(input.targetIndex)))
+
+  let nextPinned = input.pinned !== undefined ? Boolean(input.pinned) : existing.pinned
+  if (input.targetStatus === 'todo' && input.pinned === undefined) {
+    const pinnedCount = targetList.filter((t) => t.pinned).length
+    if (pinnedCount > 0) {
+      if (clampedIndex < pinnedCount) {
+        nextPinned = true
+      } else if (clampedIndex > pinnedCount) {
+        nextPinned = false
+      }
+    }
+  }
+
+  const moved: TaskItem = {
+    ...existing,
+    status: input.targetStatus,
+    pinned: nextPinned,
+    updatedAt: statusChanged ? now : existing.updatedAt,
+    startedAt,
+    completedAt
+  }
+
+  targetList.splice(clampedIndex, 0, moved)
+
+  const orderMap = new Map<string, number>()
+  targetList.forEach((item, index) => orderMap.set(item.id, index))
+
+  let next = tasks.map((t) => {
+    if (t.id === existing.id) {
+      return { ...moved, order: orderMap.get(t.id) ?? clampedIndex }
+    }
+    const reindexed = orderMap.get(t.id)
+    return reindexed === undefined ? t : { ...t, order: reindexed }
+  })
+
+  if (statusChanged) {
+    next = reindexBucket(next, existing.projectId, existing.status)
+  }
+
+  const saved = next.find((t) => t.id === existing.id) ?? moved
+  return { task: saved, tasks: sortTasks(next) }
+}
+
+export function clearDoneTasks(
+  tasks: readonly TaskItem[],
+  projectId: string
+): { removed: number; tasks: TaskItem[] } {
+  const next = tasks.filter((t) => {
+    if (t.status !== 'done') return true
+    if (projectId === ALL_PROJECTS_ID) return false
+    return t.projectId !== projectId
+  })
+  return {
+    removed: tasks.length - next.length,
+    tasks: sortTasks(next)
+  }
+}

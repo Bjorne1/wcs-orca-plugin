@@ -1,0 +1,38 @@
+{
+  "manifestVersion": 2,
+  "id": "project-tasks",
+  "name": "Project Tasks",
+  "version": "0.1.0",
+  "description": "轻量项目任务看板：按项目沉淀待办提示词，支持一键启动当前工作区 Chat（可配默认 Agent/模型/思考模式）或一键复制，三态纵向折叠与快捷勾选完成。",
+  "engines": {
+    "orca": ">=1.4.291"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "project-tasks",
+        "title": "任务看板",
+        "icon": {
+          "path": "M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01",
+          "viewBox": "0 0 24 24",
+          "mode": "stroke"
+        },
+        "entry": "src/panel.html",
+        "ui": "html",
+        "whenHidden": "keep"
+      }
+    ],
+    "events": [
+      { "on": "workspace.changed" },
+      { "on": "workspace.created" },
+      { "on": "workspace.removed" }
+    ]
+  },
+  "capabilities": [
+    { "kind": "storage:own" },
+    { "kind": "workspace:read" }
+  ]
+}

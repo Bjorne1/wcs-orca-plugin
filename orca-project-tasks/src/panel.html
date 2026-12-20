@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>任务看板</title>
+    <link rel="stylesheet" href="./panel.css" />
+  </head>
+  <body>
+    <div id="app" class="app">
+      <header class="topbar">
+        <div class="topbar-row">
+          <div class="select-wrap project-select-wrap" title="切换项目">
+            <select id="project-select" class="select project-select" aria-label="项目"></select>
+          </div>
+          <div class="select-wrap filter-select-wrap" title="筛选任务状态">
+            <select id="filter-select" class="select filter-select" aria-label="状态筛选">
+              <option value="all">全部</option>
+              <option value="todo">待办</option>
+              <option value="doing">进行中</option>
+              <option value="done">已完成</option>
+            </select>
+          </div>
+          <button
+            id="launch-config-toggle"
+            class="icon-pill-btn"
+            type="button"
+            title="默认启动配置（Agent / 模型 / 思考模式）"
+            aria-expanded="false"
+          >
+            <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="4" y1="21" x2="4" y2="14"></line>
+              <line x1="4" y1="10" x2="4" y2="3"></line>
+              <line x1="12" y1="21" x2="12" y2="12"></line>
+              <line x1="12" y1="8" x2="12" y2="3"></line>
+              <line x1="20" y1="21" x2="20" y2="16"></line>
+              <line x1="20" y1="12" x2="20" y2="3"></line>
+              <line x1="2" y1="14" x2="6" y2="14"></line>
+              <line x1="10" y1="8" x2="14" y2="8"></line>
+              <line x1="18" y1="16" x2="22" y2="16"></line>
+            </svg>
+            <span id="launch-config-summary" class="config-summary">启动设置</span>
+          </button>
+        </div>
+
+        <section id="launch-config-panel" class="launch-config hidden" aria-label="默认启动配置">
+          <div class="launch-config-head">
+            <span class="launch-config-title">默认 Chat 启动配置</span>
+            <button id="refresh-catalog-btn" class="ghost-xs-btn" type="button" title="刷新本地 Agent 与模型列表">
+              刷新
+            </button>
+          </div>
+          <div id="launch-config-status" class="launch-config-note hidden"></div>
+          <div class="launch-config-grid">
+            <label class="field-row">
+              <span class="field-label">Agent</span>
+              <select id="agent-select" class="select compact-select" aria-label="默认 Agent"></select>
+            </label>
+            <label class="field-row">
+              <span class="field-label">模型</span>
+              <select id="model-select" class="select compact-select" aria-label="默认模型"></select>
+            </label>
+            <label class="field-row">
+              <span class="field-label">思考</span>
+              <select id="effort-select" class="select compact-select" aria-label="思考模式"></select>
+            </label>
+          </div>
+        </section>
+
+        <form id="composer" class="composer" autocomplete="off">
+          <input
+            id="composer-title"
+            class="composer-title hidden"
+            type="text"
+            maxlength="160"
+            placeholder="标题（选填，不填自动取首行）"
+            aria-label="任务标题"
+          />
+          <textarea
+            id="composer-prompt"
+            class="composer-prompt"
+            rows="2"
+            placeholder="写一条待办任务提示词… (Ctrl+Enter 加入待办)"
+            aria-label="任务提示词"
+          ></textarea>
+          <div class="composer-foot">
+            <span id="composer-hint" class="composer-hint">将保存到当前项目待办</span>
+            <button id="composer-submit" class="primary-btn" type="submit" disabled>加入待办</button>
+          </div>
+        </form>
+      </header>
+
+      <main id="board" class="board" aria-live="polite"></main>
+
+      <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+    </div>
+
+    <script type="module" src="./panel.ts"></script>
+  </body>
+</html>

@@ -1,0 +1,298 @@
+import { execFile } from 'node:child_process'
+import { existsSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import type { EffortOption, InstalledAgent, ModelOption } from './types'
+
+export interface CliExecResult {
+  stdout: string
+  stderr: string
+}
+
+export type CliRunner = (
+  args: readonly string[],
+  options?: { timeoutMs?: number; signal?: AbortSignal }
+) => Promise<CliExecResult>
+
+export interface LaunchChatInput {
+  agent: string
+  prompt: string
+  worktreeSelector?: string
+  model?: string
+  effort?: string
+  focus?: boolean
+}
+
+export interface LaunchChatResult {
+  ok: boolean
+  surface: string | null
+  sessionId: string | null
+  error?: string
+}
+
+function candidateBinaries(): string[] {
+  const candidates: string[] = []
+  const addIfExists = (p: string) => {
+    if (p && existsSync(p) && !candidates.includes(p)) {
+      candidates.push(p)
+    }
+  }
+
+  // Prefer the real Orca CLI binary before bare `orca`: on Windows, a plugin worker's cwd is
+  // Orca's install directory (which contains the Electron GUI `orca.exe`), so CreateProcessW
+  // would otherwise resolve bare `orca` to Electron instead of `resources/bin/orca.exe`.
+  const execDir = process.execPath ? dirname(process.execPath) : ''
+  if (process.platform === 'win32') {
+    if (execDir) {
+      addIfExists(join(execDir, 'resources', 'bin', 'orca.exe'))
+      addIfExists(join(execDir, '..', 'resources', 'bin', 'orca.exe'))
+    }
+    const localAppData = process.env.LOCALAPPDATA
+    if (localAppData) {
+      addIfExists(join(localAppData, 'Programs', 'orca', 'resources', 'bin', 'orca.exe'))
+    }
+    // Search PATH entries explicitly for a `resources/bin/orca.exe` or `orca.exe` outside Electron dir.
+    const pathEntries = (process.env.PATH || process.env.Path || '').split(';').filter(Boolean)
+    for (const dir of pathEntries) {
+      addIfExists(join(dir, 'orca.exe'))
+    }
+  } else if (process.platform === 'darwin') {
+    if (execDir) {
+      addIfExists(join(execDir, '..', 'Resources', 'bin', 'orca'))
+    }
+    addIfExists('/Applications/Orca.app/Contents/Resources/bin/orca')
+  }
+
+  candidates.push('orca')
+  return candidates
+}
+
+function cleanCliEnv(): Record<string, string | undefined> {
+  const env: Record<string, string | undefined> = { ...process.env }
+  delete env.ELECTRON_RUN_AS_NODE
+  return env
+}
+
+function execBinary(
+  bin: string,
+  args: readonly string[],
+  options: { timeoutMs?: number; signal?: AbortSignal } = {}
+): Promise<CliExecResult> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      bin,
+      args,
+      {
+        env: cleanCliEnv(),
+        timeout: options.timeoutMs ?? 25000,
+        maxBuffer: 8 * 1024 * 1024,
+        windowsHide: true,
+        shell: false,
+        signal: options.signal
+      },
+      (error, stdout, stderr) => {
+        if (error) {
+          const enriched = Object.assign(new Error(error.message || stderr || 'orca CLI failed'), {
+            code: error.code,
+            stdout,
+            stderr
+          })
+          reject(enriched)
+          return
+        }
+        resolve({ stdout, stderr })
+      }
+    )
+  })
+}
+
+export const defaultCliRunner: CliRunner = async (args, options) => {
+  const bins = candidateBinaries()
+  let lastError: unknown
+  for (const bin of bins) {
+    try {
+      return await execBinary(bin, args, options)
+    } catch (err) {
+      lastError = err
+      const code = (err as { code?: string | number })?.code
+      if (code === 'ENOENT') continue
+      throw err
+    }
+  }
+  throw lastError ?? new Error('未找到 orca CLI 可执行文件')
+}
+
+function parseJsonEnvelope(stdout: string, stderr?: string): Record<string, unknown> {
+  const trimmed = stdout.trim()
+  if (!trimmed) {
+    throw new Error(stderr?.trim() || 'orca CLI 返回为空')
+  }
+  try {
+    return JSON.parse(trimmed) as Record<string, unknown>
+  } catch {
+    // Some commands may emit notice lines before JSON; locate the last top-level JSON object.
+    const start = trimmed.indexOf('{')
+    if (start >= 0) {
+      try {
+        return JSON.parse(trimmed.slice(start)) as Record<string, unknown>
+      } catch {
+        // fall through
+      }
+    }
+    throw new Error(stderr?.trim() || trimmed.slice(0, 240))
+  }
+}
+
+function extractErrorMessage(err: unknown): string {
+  if (err && typeof err === 'object') {
+    const obj = err as { stdout?: string; stderr?: string; message?: string }
+    if (typeof obj.stdout === 'string' && obj.stdout.trim().startsWith('{')) {
+      try {
+        const parsed = JSON.parse(obj.stdout) as { error?: { message?: string } | string }
+        if (typeof parsed.error === 'string' && parsed.error.trim()) return parsed.error.trim()
+        if (parsed.error && typeof parsed.error === 'object' && typeof parsed.error.message === 'string') {
+          return parsed.error.message.trim()
+        }
+      } catch {
+        // ignore
+      }
+    }
+    if (typeof obj.stderr === 'string' && obj.stderr.trim()) return obj.stderr.trim()
+    if (typeof obj.message === 'string' && obj.message.trim()) return obj.message.trim()
+  }
+  return String(err)
+}
+
+export async function listInstalledAgents(
+  runner: CliRunner = defaultCliRunner,
+  signal?: AbortSignal
+): Promise<InstalledAgent[]> {
+  let stdout: string
+  let stderr: string
+  try {
+    ;({ stdout, stderr } = await runner(['agent', 'installed', '--json'], { timeoutMs: 10000, signal }))
+  } catch (err) {
+    throw new Error(extractErrorMessage(err))
+  }
+  const data = parseJsonEnvelope(stdout, stderr)
+  if (data.ok === false) {
+    const errObj = data.error as { message?: string } | string | undefined
+    throw new Error(typeof errObj === 'string' ? errObj : errObj?.message || '获取已安装 Agent 失败')
+  }
+  const result = (data.result ?? data) as { agents?: unknown[] }
+  const rows = Array.isArray(result.agents) ? result.agents : []
+  return rows
+    .filter((r): r is Record<string, unknown> => Boolean(r && typeof r === 'object'))
+    .map((r) => ({
+      id: typeof r.id === 'string' ? r.id : '',
+      name: typeof r.name === 'string' && r.name.trim() ? r.name.trim() : String(r.id ?? ''),
+      isDefault: Boolean(r.default)
+    }))
+    .filter((a) => a.id.length > 0)
+}
+
+export async function listAgentModels(
+  agent: string,
+  options: { worktreeSelector?: string; runner?: CliRunner; signal?: AbortSignal } = {}
+): Promise<ModelOption[]> {
+  const runner = options.runner ?? defaultCliRunner
+  const args = ['agent', 'models', '--agent', agent]
+  if (options.worktreeSelector) {
+    args.push('--worktree', options.worktreeSelector)
+  }
+  args.push('--json')
+
+  let stdout: string
+  let stderr: string
+  try {
+    ;({ stdout, stderr } = await runner(args, { timeoutMs: 25000, signal: options.signal }))
+  } catch (err) {
+    throw new Error(extractErrorMessage(err))
+  }
+  const data = parseJsonEnvelope(stdout, stderr)
+  if (data.ok === false) {
+    const errObj = data.error as { message?: string } | string | undefined
+    throw new Error(typeof errObj === 'string' ? errObj : errObj?.message || '获取模型列表失败')
+  }
+  const result = (data.result ?? data) as { models?: unknown[] }
+  const rows = Array.isArray(result.models) ? result.models : []
+  return rows
+    .filter((r): r is Record<string, unknown> => Boolean(r && typeof r === 'object'))
+    .map((r) => {
+      const effortsRaw = Array.isArray(r.efforts) ? r.efforts : []
+      const efforts: EffortOption[] = effortsRaw
+        .filter((e): e is Record<string, unknown> => Boolean(e && typeof e === 'object'))
+        .map((e) => ({
+          value: typeof e.value === 'string' ? e.value : '',
+          label: typeof e.label === 'string' && e.label.trim() ? e.label.trim() : String(e.value ?? '')
+        }))
+        .filter((e) => e.value.length > 0)
+
+      return {
+        id: typeof r.id === 'string' ? r.id : '',
+        label: typeof r.label === 'string' && r.label.trim() ? r.label.trim() : String(r.id ?? ''),
+        isDefault: Boolean(r.isDefault),
+        efforts,
+        defaultEffort: typeof r.defaultEffort === 'string' ? r.defaultEffort : null
+      }
+    })
+    .filter((m) => m.id.length > 0)
+}
+
+export async function launchAgentChat(
+  input: LaunchChatInput,
+  options: { runner?: CliRunner; signal?: AbortSignal } = {}
+): Promise<LaunchChatResult> {
+  const runner = options.runner ?? defaultCliRunner
+  const args = ['agent', 'launch', '--agent', input.agent, '--surface', 'chat']
+  if (input.worktreeSelector) {
+    args.push('--worktree', input.worktreeSelector)
+  }
+  if (input.model) {
+    args.push('--model', input.model)
+    if (input.effort) {
+      args.push('--effort', input.effort)
+    }
+  }
+  args.push('--prompt', input.prompt)
+  if (input.focus !== false) {
+    args.push('--focus')
+  }
+  args.push('--json')
+
+  try {
+    const { stdout, stderr } = await runner(args, { timeoutMs: 45000, signal: options.signal })
+    const data = parseJsonEnvelope(stdout, stderr)
+    if (data.ok === false) {
+      const errObj = data.error as { message?: string } | string | undefined
+      return {
+        ok: false,
+        surface: null,
+        sessionId: null,
+        error: typeof errObj === 'string' ? errObj : errObj?.message || '启动 Agent 失败'
+      }
+    }
+    const result = (data.result ?? data) as Record<string, unknown>
+    const outcome = result.outcome && typeof result.outcome === 'object' ? (result.outcome as Record<string, unknown>) : null
+    const surface =
+      (typeof outcome?.kind === 'string' && outcome.kind) ||
+      (typeof result.surface === 'string' && result.surface) ||
+      'chat'
+    const sessionId =
+      (typeof outcome?.sessionId === 'string' && outcome.sessionId) ||
+      (typeof result.sessionId === 'string' && result.sessionId) ||
+      (typeof result.orcaSessionId === 'string' && result.orcaSessionId) ||
+      null
+    return {
+      ok: true,
+      surface,
+      sessionId
+    }
+  } catch (err) {
+    return {
+      ok: false,
+      surface: null,
+      sessionId: null,
+      error: extractErrorMessage(err)
+    }
+  }
+}
