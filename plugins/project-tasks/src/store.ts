@@ -3,6 +3,7 @@ import {
   DEFAULT_LAUNCH_DEFAULTS,
   DEFAULT_UI_PREFS,
   INBOX_PROJECT_ID,
+  type LaunchConfig,
   type LaunchDefaults,
   type StatusFilter,
   type TaskItem,
@@ -87,6 +88,8 @@ export function normalizeStoredTasks(raw: unknown): TaskItem[] {
       }
     }
 
+    const launchConfig = normalizeLaunchConfig(obj.launchConfig)
+
     result.push({
       id,
       projectId,
@@ -99,14 +102,15 @@ export function normalizeStoredTasks(raw: unknown): TaskItem[] {
       updatedAt,
       startedAt,
       completedAt,
+      launchConfig,
       lastLaunch
     })
   }
   return sortTasks(result)
 }
 
-export function normalizeLaunchDefaults(raw: unknown): LaunchDefaults {
-  if (!raw || typeof raw !== 'object') return { ...DEFAULT_LAUNCH_DEFAULTS }
+export function normalizeLaunchConfig(raw: unknown): LaunchConfig | null {
+  if (!raw || typeof raw !== 'object') return null
   const obj = raw as Record<string, unknown>
   return {
     agent: typeof obj.agent === 'string' ? obj.agent.trim() : '',
@@ -115,11 +119,65 @@ export function normalizeLaunchDefaults(raw: unknown): LaunchDefaults {
   }
 }
 
+export function normalizeLaunchDefaults(raw: unknown): LaunchDefaults {
+  return normalizeLaunchConfig(raw) ?? { ...DEFAULT_LAUNCH_DEFAULTS }
+}
+
+export function resolveEffectiveLaunchConfig(
+  taskLaunch: LaunchConfig | null | undefined,
+  defaults: LaunchDefaults,
+  explicit?: Partial<LaunchConfig> | null
+): LaunchConfig {
+  const expAgent = explicit?.agent?.trim() ?? ''
+  const expModel = explicit?.model?.trim() ?? ''
+  const expEffort = explicit?.effort?.trim() ?? ''
+
+  if (expAgent || expModel || expEffort) {
+    const base = taskLaunch
+      ? resolveEffectiveLaunchConfig(taskLaunch, defaults, null)
+      : defaults
+    const agent = expAgent || base.agent
+    const sameAgent = !expAgent || expAgent === base.agent
+    const model = expModel || (sameAgent ? base.model : '')
+    const sameModel = sameAgent && (!expModel || expModel === base.model)
+    const effort = expEffort || (sameModel ? base.effort : '')
+    return { agent, model, effort }
+  }
+
+  if (!taskLaunch) {
+    return {
+      agent: defaults.agent,
+      model: defaults.model,
+      effort: defaults.effort
+    }
+  }
+
+  const taskAgent = taskLaunch.agent.trim()
+  const taskModel = taskLaunch.model.trim()
+  const taskEffort = taskLaunch.effort.trim()
+  const agent = taskAgent || defaults.agent
+  const sameAgentAsDefault = !taskAgent || taskAgent === defaults.agent
+  const model = taskModel || (sameAgentAsDefault ? defaults.model : '')
+  const sameModelAsDefault = sameAgentAsDefault && (!taskModel || taskModel === defaults.model)
+  const effort = taskEffort || (sameModelAsDefault ? defaults.effort : '')
+  return { agent, model, effort }
+}
+
+export const MIN_COMPOSER_HEIGHT = 80
+export const MAX_COMPOSER_HEIGHT = 480
+
+export function normalizeComposerHeight(raw: unknown): number | null {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return null
+  return Math.round(Math.max(MIN_COMPOSER_HEIGHT, Math.min(MAX_COMPOSER_HEIGHT, raw)))
+}
+
 export function normalizeUiPrefs(raw: unknown): UiPrefs {
   if (!raw || typeof raw !== 'object') {
     return {
       filter: DEFAULT_UI_PREFS.filter,
-      collapsed: { ...DEFAULT_UI_PREFS.collapsed }
+      collapsed: { ...DEFAULT_UI_PREFS.collapsed },
+      composerLaunch: null,
+      composerHeight: null
     }
   }
   const obj = raw as Record<string, unknown>
@@ -134,7 +192,9 @@ export function normalizeUiPrefs(raw: unknown): UiPrefs {
       todo: typeof c.todo === 'boolean' ? c.todo : DEFAULT_UI_PREFS.collapsed.todo,
       doing: typeof c.doing === 'boolean' ? c.doing : DEFAULT_UI_PREFS.collapsed.doing,
       done: typeof c.done === 'boolean' ? c.done : DEFAULT_UI_PREFS.collapsed.done
-    }
+    },
+    composerLaunch: normalizeLaunchConfig(obj.composerLaunch),
+    composerHeight: normalizeComposerHeight(obj.composerHeight)
   }
 }
 
@@ -176,6 +236,7 @@ export function createTask(
     title?: string
     prompt: string
     placement?: 'top' | 'bottom'
+    launchConfig?: LaunchConfig | null
     now?: number
   }
 ): { task: TaskItem; tasks: TaskItem[] } {
@@ -209,6 +270,7 @@ export function createTask(
     updatedAt: now,
     startedAt: null,
     completedAt: null,
+    launchConfig: normalizeLaunchConfig(input.launchConfig),
     lastLaunch: null
   }
 
@@ -226,6 +288,7 @@ export function updateTask(
     status?: TaskStatus
     pinned?: boolean
     projectId?: string
+    launchConfig?: LaunchConfig | null
     lastLaunch?: TaskLaunchInfo | null
     now?: number
   }
@@ -291,6 +354,10 @@ export function updateTask(
     updatedAt: now,
     startedAt,
     completedAt,
+    launchConfig:
+      input.launchConfig !== undefined
+        ? normalizeLaunchConfig(input.launchConfig)
+        : existing.launchConfig ?? null,
     lastLaunch: input.lastLaunch !== undefined ? input.lastLaunch : existing.lastLaunch ?? null
   }
 

@@ -1,6 +1,6 @@
 import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
 import * as main from './worker'
-import { resetCliRunnerForTests, setCliRunnerForTests } from './worker'
+import { resetCliRunnerForTests, setCliRunnerForTests, worktreeSelectorFromContext } from './worker'
 
 afterEach(() => {
   resetCliRunnerForTests()
@@ -189,5 +189,150 @@ test('broadcasts context.changed when workspace.changed fires', async () => {
 
   assert.ok(worker.posts.some((p) => p.event === 'context.changed'))
   assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('launches task using per-task launchConfig instead of global defaults', async () => {
+  const calls: string[][] = []
+  setCliRunnerForTests(async (args) => {
+    calls.push([...args])
+    if (args[0] === 'agent' && args[1] === 'launch') {
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: { outcome: { kind: 'chat', sessionId: 'sess-codex' } }
+        }),
+        stderr: ''
+      }
+    }
+    throw new Error(`Unexpected CLI args: ${args.join(' ')}`)
+  })
+
+  const host = createMockHost()
+  const worker = await mountWorker(main, { host })
+
+  await worker.request('launch.saveDefaults', {
+    agent: 'claude',
+    model: 'claude-sonnet',
+    effort: 'high'
+  })
+
+  const created = await worker.request('tasks.create', {
+    projectId: 'proj-demo',
+    prompt: '用 Codex 检查构建脚本',
+    launchConfig: { agent: 'codex', model: 'gpt-5.3-codex', effort: 'medium' }
+  })
+
+  const launched = await worker.request('tasks.launch', { id: created.task.id })
+  assert.equal(launched.ok, true)
+  assert.equal(launched.task?.lastLaunch?.agent, 'codex')
+  assert.equal(launched.task?.lastLaunch?.model, 'gpt-5.3-codex')
+  assert.equal(launched.task?.lastLaunch?.effort, 'medium')
+
+  const launchArgs = calls.find((c) => c[0] === 'agent' && c[1] === 'launch')
+  assert.ok(launchArgs)
+  assert.equal(launchArgs[launchArgs.indexOf('--agent') + 1], 'codex')
+  assert.equal(launchArgs[launchArgs.indexOf('--model') + 1], 'gpt-5.3-codex')
+  assert.equal(launchArgs[launchArgs.indexOf('--effort') + 1], 'medium')
+
+  await worker.deactivate()
+})
+
+test('resolves bare composite/wt2 worktree ids and falls back to active worktree via CLI', async () => {
+  assert.equal(
+    worktreeSelectorFromContext({
+      workspaceId: '12f09ac9-df68-410c-a2a7-fc66bff174ab::D:/wcs_project/wcs-orca-plugin',
+      workspacePath: null,
+      workspaceName: 'main',
+      branch: 'main',
+      projectId: 'p1',
+      projectName: 'wcs-orca-plugin'
+    }),
+    'id:12f09ac9-df68-410c-a2a7-fc66bff174ab::D:/wcs_project/wcs-orca-plugin'
+  )
+
+  assert.equal(
+    worktreeSelectorFromContext({
+      workspaceId: 'wt2:local:d94f5797-4939-4c56-b78f-528c7728585d',
+      workspacePath: null,
+      workspaceName: 'main',
+      branch: 'main',
+      projectId: 'p1',
+      projectName: 'wcs-orca-plugin'
+    }),
+    'identity:wt2:local:d94f5797-4939-4c56-b78f-528c7728585d'
+  )
+
+  // Simulate host returning null context while Orca CLI knows the active worktree
+  const calls: string[][] = []
+  setCliRunnerForTests(async (args) => {
+    calls.push([...args])
+    if (args[0] === 'worktree' && args[1] === 'show') {
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: {
+            worktree: {
+              id: 'repo-1::D:/code/demo-repo',
+              identity: { key: 'wt2:local:abc-123' },
+              path: 'D:/code/demo-repo'
+            }
+          }
+        }),
+        stderr: ''
+      }
+    }
+    if (args[0] === 'agent' && args[1] === 'launch') {
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: { outcome: { kind: 'chat', sessionId: 'sess-active' } }
+        }),
+        stderr: ''
+      }
+    }
+    throw new Error(`Unexpected CLI args: ${args.join(' ')}`)
+  })
+
+  const emptyContextHost = mockHost({
+    results: {
+      'workspace.readContext': null,
+      'workspace.list': { workspaces: [], truncated: false },
+      'project.list': { projects: [], truncated: false }
+    }
+  })
+  const worker = await mountWorker(main, { host: emptyContextHost })
+  await worker.request('launch.saveDefaults', { agent: 'claude', model: 'claude-sonnet', effort: '' })
+  const created = await worker.request('tasks.create', {
+    projectId: 'proj-demo',
+    prompt: '测试 active worktree 兜底'
+  })
+
+  const launched = await worker.request('tasks.launch', { id: created.task.id })
+  assert.equal(launched.ok, true)
+  const launchArgs = calls.find((c) => c[0] === 'agent' && c[1] === 'launch')
+  assert.ok(launchArgs)
+  assert.equal(launchArgs[launchArgs.indexOf('--worktree') + 1], 'identity:wt2:local:abc-123')
+
+  await worker.deactivate()
+})
+
+test('persists and resets composerLaunch and composerHeight in uiPrefs', async () => {
+  const host = createMockHost()
+  const worker = await mountWorker(main, { host })
+
+  const saved = await worker.request('ui.savePrefs', {
+    composerLaunch: { agent: 'codex', model: 'gpt-5', effort: 'high' },
+    composerHeight: 140
+  })
+  assert.deepEqual(saved.composerLaunch, { agent: 'codex', model: 'gpt-5', effort: 'high' })
+  assert.equal(saved.composerHeight, 140)
+
+  const reset = await worker.request('ui.savePrefs', {
+    composerLaunch: null
+  })
+  assert.equal(reset.composerLaunch, null)
+  assert.equal(reset.composerHeight, 140)
+
   await worker.deactivate()
 })

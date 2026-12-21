@@ -149,6 +149,11 @@ select {
   flex: 0 0 auto;
 }
 
+.ico-xs {
+  width: 11px;
+  height: 11px;
+}
+
 /* Launch Config Drawer */
 .launch-config {
   padding: 8px 9px;
@@ -237,15 +242,106 @@ select {
 
 .composer-prompt {
   width: 100%;
-  min-height: 40px;
-  max-height: 160px;
+  min-height: 80px;
+  height: 88px;
+  max-height: 45vh;
   border: none;
   background: transparent;
   padding: 0;
-  resize: none;
+  resize: vertical;
   outline: none;
   line-height: 1.45;
   overflow-y: auto;
+}
+
+.composer-resize-handle {
+  position: relative;
+  height: 7px;
+  margin: -3px 0 -2px;
+  cursor: ns-resize;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  user-select: none;
+  touch-action: none;
+}
+
+.composer-resize-handle::before {
+  content: "";
+  width: 28px;
+  height: 2px;
+  border-radius: 999px;
+  background: var(--orca-border, rgba(255, 255, 255, 0.14));
+  transition: background 120ms ease, width 120ms ease;
+}
+
+.composer-resize-handle:hover::before,
+.composer-resize-handle.resizing::before {
+  width: 44px;
+  background: var(--orca-primary, #3b82f6);
+}
+
+.composer-launch-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding-top: 4px;
+  border-top: 1px solid var(--orca-border, rgba(255, 255, 255, 0.08));
+}
+
+.mini-select {
+  height: 23px;
+  padding: 0 18px 0 6px;
+  font-size: 11px;
+  background-position: right 4px center;
+  min-width: 0;
+}
+
+.composer-agent-select {
+  flex: 0 1 88px;
+  min-width: 68px;
+}
+
+.composer-model-select {
+  flex: 1 1 112px;
+  min-width: 86px;
+}
+
+.composer-effort-select {
+  flex: 0 1 78px;
+  min-width: 62px;
+}
+
+.composer-reset-btn {
+  flex: 0 0 auto;
+  height: 23px;
+  padding: 0 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  border: 1px solid var(--orca-border, rgba(255, 255, 255, 0.1));
+}
+
+.composer-reset-btn.modified {
+  color: var(--pt-active);
+  border-color: color-mix(in srgb, var(--pt-active) 42%, transparent);
+  background: color-mix(in srgb, var(--pt-active) 10%, transparent);
+}
+
+.composer-reset-btn.modified:hover {
+  background: color-mix(in srgb, var(--pt-active) 18%, transparent);
+  color: var(--pt-active);
+}
+
+.composer-reset-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.composer-reset-btn:disabled:hover {
+  background: transparent;
+  color: var(--orca-muted-foreground, #8a8f98);
 }
 
 .composer-foot {
@@ -652,6 +748,71 @@ select {
   color: var(--pt-pin);
 }
 
+.meta-pill.launch-pill {
+  border: 1px solid transparent;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  padding: 1px 7px;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.meta-pill.launch-pill:hover,
+.meta-pill.launch-pill.open {
+  background: var(--orca-accent, rgba(255, 255, 255, 0.1));
+  color: var(--orca-foreground);
+  border-color: var(--orca-border, rgba(255, 255, 255, 0.18));
+}
+
+.meta-pill.launch-pill.custom {
+  background: color-mix(in srgb, var(--pt-active) 12%, transparent);
+  color: var(--pt-active);
+  border-color: color-mix(in srgb, var(--pt-active) 32%, transparent);
+}
+
+.meta-pill.launch-pill.custom:hover,
+.meta-pill.launch-pill.custom.open {
+  background: color-mix(in srgb, var(--pt-active) 20%, transparent);
+  border-color: color-mix(in srgb, var(--pt-active) 55%, transparent);
+}
+
+/* Inline Task Launch Config Editor */
+.card-launch-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px 8px;
+  border-radius: calc(var(--orca-radius, 6px) - 1px);
+  border: 1px solid var(--orca-border, rgba(255, 255, 255, 0.12));
+  background: var(--orca-muted, rgba(255, 255, 255, 0.03));
+}
+
+.card-launch-editor-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.card-launch-editor-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--orca-muted-foreground);
+}
+
+.card-launch-editor-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.card-launch-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
 /* Card Actions */
 .card-actions {
   display: flex;
@@ -703,6 +864,19 @@ select {
   background: var(--pt-active);
   color: var(--pt-active-fg);
   border-color: var(--pt-active);
+}
+
+.action-btn.complete-btn {
+  border-color: color-mix(in srgb, #22c55e 48%, transparent);
+  background: color-mix(in srgb, #22c55e 12%, transparent);
+  color: #22c55e;
+  font-weight: 500;
+}
+
+.action-btn.complete-btn:hover:not(:disabled) {
+  background: #22c55e;
+  color: #ffffff;
+  border-color: #22c55e;
 }
 
 .action-btn.copied {
@@ -768,10 +942,20 @@ select {
 }
 
 .edit-textarea {
-  min-height: 76px;
+  min-height: 84px;
   resize: vertical;
   font-size: 12px;
   line-height: 1.45;
+}
+
+.edit-launch-section {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 6px 7px;
+  border-radius: calc(var(--orca-radius, 6px) - 1px);
+  border: 1px solid var(--orca-border, rgba(255, 255, 255, 0.1));
+  background: var(--orca-muted, rgba(255, 255, 255, 0.025));
 }
 
 .edit-input:focus,

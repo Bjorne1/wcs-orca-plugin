@@ -4,6 +4,14 @@ export const ALL_PROJECTS_ID = '__all__'
 export type TaskStatus = 'todo' | 'doing' | 'done'
 export type StatusFilter = 'all' | TaskStatus
 
+export interface LaunchConfig {
+  agent: string
+  model: string
+  effort: string
+}
+
+export type LaunchDefaults = LaunchConfig
+
 export interface TaskLaunchInfo {
   agent: string
   model?: string | null
@@ -25,18 +33,15 @@ export interface TaskItem {
   updatedAt: number
   startedAt?: number | null
   completedAt?: number | null
+  launchConfig?: LaunchConfig | null
   lastLaunch?: TaskLaunchInfo | null
-}
-
-export interface LaunchDefaults {
-  agent: string
-  model: string
-  effort: string
 }
 
 export interface UiPrefs {
   filter: StatusFilter
   collapsed: Record<TaskStatus, boolean>
+  composerLaunch?: LaunchConfig | null
+  composerHeight?: number | null
 }
 
 export interface ProjectSummary {
@@ -97,7 +102,9 @@ export const DEFAULT_UI_PREFS: UiPrefs = {
     todo: false,
     doing: false,
     done: true
-  }
+  },
+  composerLaunch: null,
+  composerHeight: null
 }
 
 export const DEFAULT_LAUNCH_DEFAULTS: LaunchDefaults = {

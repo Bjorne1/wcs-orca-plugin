@@ -79,10 +79,49 @@
           <textarea
             id="composer-prompt"
             class="composer-prompt"
-            rows="2"
+            rows="4"
             placeholder="写一条待办任务提示词… (Ctrl+Enter 加入待办)"
             aria-label="任务提示词"
           ></textarea>
+          <div
+            id="composer-resize-handle"
+            class="composer-resize-handle"
+            role="separator"
+            aria-orientation="horizontal"
+            title="上下拖拽调整输入框高度"
+          ></div>
+          <div class="composer-launch-bar" aria-label="当前任务启动配置">
+            <select
+              id="composer-agent-select"
+              class="select mini-select composer-agent-select"
+              title="当前任务使用的 Agent"
+              aria-label="当前任务 Agent"
+            ></select>
+            <select
+              id="composer-model-select"
+              class="select mini-select composer-model-select"
+              title="当前任务使用的模型"
+              aria-label="当前任务模型"
+            ></select>
+            <select
+              id="composer-effort-select"
+              class="select mini-select composer-effort-select"
+              title="当前任务使用的思考强度"
+              aria-label="当前任务思考强度"
+            ></select>
+            <button
+              id="composer-launch-reset"
+              class="ghost-xs-btn composer-reset-btn"
+              type="button"
+              title="恢复为右上角默认启动配置"
+            >
+              <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M3 12a9 9 0 1 0 3-6.7L3 8"></path>
+                <path d="M3 3v5h5"></path>
+              </svg>
+              <span>重置</span>
+            </button>
+          </div>
           <div class="composer-foot">
             <span id="composer-hint" class="composer-hint">将保存到当前项目待办</span>
             <button id="composer-submit" class="primary-btn" type="submit" disabled>加入待办</button>

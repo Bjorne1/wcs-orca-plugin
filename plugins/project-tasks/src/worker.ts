@@ -2,9 +2,11 @@ import { randomUUID } from 'node:crypto'
 import type { OrcaWorkerApi } from 'orca/worker'
 import {
   defaultCliRunner,
+  getActiveWorktree,
   launchAgentChat,
   listAgentModels,
   listInstalledAgents,
+  type ActiveWorktreeInfo,
   type CliRunner
 } from './orca-cli'
 import {
@@ -19,6 +21,7 @@ import {
   normalizeStoredTasks,
   normalizeUiPrefs,
   reorderTask,
+  resolveEffectiveLaunchConfig,
   updateTask
 } from './store'
 import {
@@ -47,6 +50,26 @@ export function resetCliRunnerForTests(): void {
 function normalizePath(p: string | null | undefined): string {
   if (!p) return ''
   return p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+}
+
+function normalizeBranch(branch: string | null | undefined): string {
+  if (!branch) return ''
+  return branch.trim().replace(/^refs\/heads\//, '')
+}
+
+function stripSelectorPrefix(id: string | null | undefined): string {
+  if (!id) return ''
+  return id.trim().replace(/^(?:identity|id|folder|path):/, '')
+}
+
+function extractPathFromCompositeId(id: string | null | undefined): string | null {
+  if (!id) return null
+  const bare = stripSelectorPrefix(id)
+  const idx = bare.indexOf('::')
+  if (idx < 0) return null
+  const tail = bare.slice(idx + 2).trim()
+  if (!tail) return null
+  return tail
 }
 
 function pathMatchesProject(workspacePath: string, projectPath: string): boolean {
@@ -92,14 +115,24 @@ async function resolveProjectsAndContext(orca: OrcaWorkerApi): Promise<{
     }
   }
 
-  const matchedWs =
-    (rawContext.workspaceId ? workspaces.find((w) => w.id === rawContext.workspaceId) : undefined) ??
-    workspaces.find(
-      (w) =>
-        w.name === rawContext.displayName &&
-        (!rawContext.branch || !w.branch || w.branch === rawContext.branch)
-    )
+  const rawId = rawContext.workspaceId?.trim() || ''
+  const rawBareId = stripSelectorPrefix(rawId)
+  const rawExtractedPath = extractPathFromCompositeId(rawId)
+  const rawBranch = normalizeBranch(rawContext.branch)
 
+  const matchedWs =
+    (rawId ? workspaces.find((w) => w.id === rawId) : undefined) ??
+    (rawBareId ? workspaces.find((w) => stripSelectorPrefix(w.id) === rawBareId) : undefined) ??
+    (rawExtractedPath
+      ? workspaces.find((w) => normalizePath(w.path) === normalizePath(rawExtractedPath))
+      : undefined) ??
+    workspaces.find((w) => {
+      if (w.name !== rawContext.displayName) return false
+      const wsBranch = normalizeBranch(w.branch)
+      return !rawBranch || !wsBranch || wsBranch === rawBranch
+    })
+
+  const resolvedPath = matchedWs?.path ?? rawExtractedPath ?? null
   let projectId: string | null = null
   let projectName: string | null = null
 
@@ -114,12 +147,12 @@ async function resolveProjectsAndContext(orca: OrcaWorkerApi): Promise<{
         kind: matchedWs.kind === 'folder' ? 'folder' : 'git'
       })
     }
-  } else if (matchedWs?.path) {
-    const byPath = projects.find((p) => pathMatchesProject(matchedWs.path, p.path))
+  } else if (resolvedPath) {
+    const byPath = projects.find((p) => pathMatchesProject(resolvedPath, p.path))
     if (byPath) {
       projectId = byPath.id
       projectName = byPath.name
-    } else {
+    } else if (matchedWs) {
       projectId = matchedWs.id
       projectName = matchedWs.project ?? matchedWs.name
       projects.push({
@@ -128,16 +161,19 @@ async function resolveProjectsAndContext(orca: OrcaWorkerApi): Promise<{
         path: matchedWs.path,
         kind: matchedWs.kind === 'folder' ? 'folder' : 'git'
       })
+    } else if (rawId) {
+      projectId = rawId
+      projectName = rawContext.displayName
     }
-  } else if (rawContext.workspaceId) {
-    projectId = rawContext.workspaceId
+  } else if (rawId) {
+    projectId = rawId
     projectName = rawContext.displayName
   }
 
   return {
     context: {
-      workspaceId: rawContext.workspaceId ?? matchedWs?.id ?? null,
-      workspacePath: matchedWs?.path ?? null,
+      workspaceId: matchedWs?.id ?? (rawId || null),
+      workspacePath: resolvedPath,
       workspaceName: rawContext.displayName || matchedWs?.name || null,
       branch: rawContext.branch || matchedWs?.branch || null,
       projectId,
@@ -147,19 +183,54 @@ async function resolveProjectsAndContext(orca: OrcaWorkerApi): Promise<{
   }
 }
 
-function worktreeSelectorFromContext(context: ActiveContext): string | undefined {
+export function worktreeSelectorFromContext(context: ActiveContext): string | undefined {
   const id = context.workspaceId?.trim()
-  if (
-    id &&
-    (id.startsWith('identity:') ||
+  if (id) {
+    if (
+      id.startsWith('identity:') ||
       id.startsWith('folder:') ||
       id.startsWith('id:') ||
-      id.startsWith('path:'))
-  ) {
-    return id
+      id.startsWith('path:')
+    ) {
+      return id
+    }
+    if (id.startsWith('wt2:')) {
+      return `identity:${id}`
+    }
+    if (id.includes('::')) {
+      return `id:${id}`
+    }
   }
   if (context.workspacePath?.trim()) {
     return `path:${context.workspacePath.trim()}`
+  }
+  return undefined
+}
+
+function worktreeSelectorFromActiveInfo(wt: ActiveWorktreeInfo | null): string | undefined {
+  if (!wt) return undefined
+  if (wt.identityKey) {
+    return wt.identityKey.startsWith('identity:') ? wt.identityKey : `identity:${wt.identityKey}`
+  }
+  if (wt.id) {
+    if (
+      wt.id.startsWith('identity:') ||
+      wt.id.startsWith('folder:') ||
+      wt.id.startsWith('id:') ||
+      wt.id.startsWith('path:')
+    ) {
+      return wt.id
+    }
+    if (wt.id.startsWith('wt2:')) {
+      return `identity:${wt.id}`
+    }
+    if (wt.id.includes('::')) {
+      return `id:${wt.id}`
+    }
+    return wt.id
+  }
+  if (wt.path) {
+    return `path:${wt.path}`
   }
   return undefined
 }
@@ -303,7 +374,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         projectId,
         title: input.title,
         prompt: input.prompt,
-        placement: input.placement
+        placement: input.placement,
+        launchConfig: input.launchConfig
       })
       await writeTasks(tasks)
       orca.panels.post('board.changed', { tasks })
@@ -374,7 +446,11 @@ export default function activate(orca: OrcaWorkerApi): void {
         collapsed: {
           ...current.collapsed,
           ...(input.collapsed ?? {})
-        }
+        },
+        composerLaunch:
+          'composerLaunch' in input ? input.composerLaunch : current.composerLaunch ?? null,
+        composerHeight:
+          'composerHeight' in input ? input.composerHeight : current.composerHeight ?? null
       })
       await orca.storage.set(UI_PREFS_KEY, next as unknown as import('orca/worker').JsonValue)
       orca.panels.post('uiPrefs.changed', next)
@@ -397,9 +473,14 @@ export default function activate(orca: OrcaWorkerApi): void {
       return { ok: false, error: '任务提示词为空，无法启动。' }
     }
 
-    let agent = (input.agent ?? defaults.agent ?? '').trim()
-    let model = (input.model ?? defaults.model ?? '').trim()
-    const effort = (input.effort ?? defaults.effort ?? '').trim()
+    const resolvedConfig = resolveEffectiveLaunchConfig(task.launchConfig, defaults, {
+      agent: input.agent,
+      model: input.model,
+      effort: input.effort
+    })
+    let agent = resolvedConfig.agent
+    let model = resolvedConfig.model
+    const effort = resolvedConfig.effort
 
     if (!agent || (effort && !model)) {
       const catalog = await getLaunchCatalog(agent || undefined, false, signal)
@@ -422,8 +503,15 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
     }
 
-    const worktreeSelector = worktreeSelectorFromContext(context)
+    let worktreeSelector = worktreeSelectorFromContext(context)
     if (!worktreeSelector) {
+      const activeWt = await getActiveWorktree({ runner: cliRunner, signal })
+      worktreeSelector = worktreeSelectorFromActiveInfo(activeWt)
+    }
+    if (!worktreeSelector) {
+      orca.log(
+        `tasks.launch: no worktree selector (workspaceId=${context.workspaceId ?? 'null'}, hasPath=${Boolean(context.workspacePath)})`
+      )
       return {
         ok: false,
         error: '当前没有聚焦的工作区，请先点选一个项目工作区后再启动，或直接点击「复制」。'

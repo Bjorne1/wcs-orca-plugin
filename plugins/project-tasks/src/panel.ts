@@ -4,7 +4,8 @@ import {
   DEFAULT_UI_PREFS,
   INBOX_PROJECT_ID,
   type ActiveContext,
-  type LaunchCatalog,
+  type InstalledAgent,
+  type LaunchConfig,
   type LaunchDefaults,
   type ModelOption,
   type ProjectSummary,
@@ -13,6 +14,11 @@ import {
   type TaskStatus,
   type UiPrefs
 } from './types'
+import {
+  MAX_COMPOSER_HEIGHT,
+  MIN_COMPOSER_HEIGHT,
+  resolveEffectiveLaunchConfig
+} from './store'
 import './protocol'
 
 const STATUS_META: Record<TaskStatus, { label: string; empty: string }> = {
@@ -22,6 +28,14 @@ const STATUS_META: Record<TaskStatus, { label: string; empty: string }> = {
 }
 
 const SECTION_ORDER: readonly TaskStatus[] = ['todo', 'doing', 'done']
+const DEFAULT_COMPOSER_HEIGHT = 88
+
+interface EditDraft {
+  id: string
+  title: string
+  prompt: string
+  launchConfig: LaunchConfig
+}
 
 interface PanelState {
   context: ActiveContext
@@ -31,10 +45,18 @@ interface PanelState {
   followActiveProject: boolean
   launchDefaults: LaunchDefaults
   uiPrefs: UiPrefs
-  catalog: LaunchCatalog | null
-  catalogLoading: boolean
+  agents: InstalledAgent[]
+  defaultCatalogAgent: string
+  catalogAvailable: boolean
+  catalogError: string | null
+  catalogLoadedOnce: boolean
+  modelsByAgent: Map<string, ModelOption[]>
+  modelsErrorByAgent: Map<string, string | null>
+  loadingAgents: Set<string>
   configOpen: boolean
   editingId: string | null
+  editDraft: EditDraft | null
+  configuringTaskId: string | null
   expandedIds: Set<string>
   launchingIds: Set<string>
   copiedId: string | null
@@ -58,12 +80,22 @@ const state: PanelState = {
   launchDefaults: { ...DEFAULT_LAUNCH_DEFAULTS },
   uiPrefs: {
     filter: DEFAULT_UI_PREFS.filter,
-    collapsed: { ...DEFAULT_UI_PREFS.collapsed }
+    collapsed: { ...DEFAULT_UI_PREFS.collapsed },
+    composerLaunch: null,
+    composerHeight: null
   },
-  catalog: null,
-  catalogLoading: false,
+  agents: [],
+  defaultCatalogAgent: '',
+  catalogAvailable: true,
+  catalogError: null,
+  catalogLoadedOnce: false,
+  modelsByAgent: new Map(),
+  modelsErrorByAgent: new Map(),
+  loadingAgents: new Set(),
   configOpen: false,
   editingId: null,
+  editDraft: null,
+  configuringTaskId: null,
   expandedIds: new Set(),
   launchingIds: new Set(),
   copiedId: null,
@@ -84,6 +116,11 @@ const elEffortSelect = document.getElementById('effort-select') as HTMLSelectEle
 const elComposer = document.getElementById('composer') as HTMLFormElement
 const elComposerTitle = document.getElementById('composer-title') as HTMLInputElement
 const elComposerPrompt = document.getElementById('composer-prompt') as HTMLTextAreaElement
+const elComposerResizeHandle = document.getElementById('composer-resize-handle') as HTMLElement
+const elComposerAgentSelect = document.getElementById('composer-agent-select') as HTMLSelectElement
+const elComposerModelSelect = document.getElementById('composer-model-select') as HTMLSelectElement
+const elComposerEffortSelect = document.getElementById('composer-effort-select') as HTMLSelectElement
+const elComposerLaunchReset = document.getElementById('composer-launch-reset') as HTMLButtonElement
 const elComposerHint = document.getElementById('composer-hint') as HTMLSpanElement
 const elComposerSubmit = document.getElementById('composer-submit') as HTMLButtonElement
 const elBoard = document.getElementById('board') as HTMLElement
@@ -92,6 +129,8 @@ const elToast = document.getElementById('toast') as HTMLElement
 let toastTimer: number | null = null
 let copyTimer: number | null = null
 let clearDoneTimer: number | null = null
+let heightSaveTimer: number | null = null
+let lastAppliedComposerHeight = DEFAULT_COMPOSER_HEIGHT
 
 function showToast(message: string, isError = false): void {
   if (toastTimer !== null) window.clearTimeout(toastTimer)
@@ -147,9 +186,26 @@ function taskPromptForCopy(task: TaskItem): string {
   return task.prompt.trim() || task.title.trim()
 }
 
-function autoResizeTextarea(textarea: HTMLTextAreaElement): void {
-  textarea.style.height = 'auto'
-  textarea.style.height = `${Math.min(160, Math.max(40, textarea.scrollHeight))}px`
+function clampComposerHeight(height: number): number {
+  const viewportMax = Math.max(MIN_COMPOSER_HEIGHT, Math.floor(window.innerHeight * 0.48))
+  const upper = Math.min(MAX_COMPOSER_HEIGHT, viewportMax)
+  return Math.round(Math.max(MIN_COMPOSER_HEIGHT, Math.min(upper, height)))
+}
+
+function applyComposerHeight(height: number | null | undefined): void {
+  const target = clampComposerHeight(height ?? DEFAULT_COMPOSER_HEIGHT)
+  lastAppliedComposerHeight = target
+  elComposerPrompt.style.height = `${target}px`
+}
+
+function schedulePersistComposerHeight(height: number): void {
+  const clamped = clampComposerHeight(height)
+  if (clamped === state.uiPrefs.composerHeight) return
+  if (heightSaveTimer !== null) window.clearTimeout(heightSaveTimer)
+  heightSaveTimer = window.setTimeout(() => {
+    heightSaveTimer = null
+    void saveUiPrefs({ composerHeight: clamped })
+  }, 180)
 }
 
 async function copyText(text: string): Promise<boolean> {
@@ -194,6 +250,221 @@ function createSvg(pathD: string, extra?: string): SVGSVGElement {
   path.setAttribute('d', pathD)
   svg.appendChild(path)
   return svg
+}
+
+function launchConfigsEqual(a: LaunchConfig, b: LaunchConfig): boolean {
+  return a.agent === b.agent && a.model === b.model && a.effort === b.effort
+}
+
+function getComposerLaunch(): LaunchConfig {
+  return state.uiPrefs.composerLaunch ?? state.launchDefaults
+}
+
+function isComposerLaunchModified(): boolean {
+  if (!state.uiPrefs.composerLaunch) return false
+  return !launchConfigsEqual(state.uiPrefs.composerLaunch, state.launchDefaults)
+}
+
+function defaultAgentId(): string {
+  return (
+    state.agents.find((a) => a.isDefault)?.id ??
+    state.defaultCatalogAgent ??
+    state.agents[0]?.id ??
+    ''
+  )
+}
+
+function effectiveAgentForCatalog(agent: string): string {
+  return agent.trim() || defaultAgentId()
+}
+
+function modelsForAgent(agent: string): ModelOption[] {
+  const key = effectiveAgentForCatalog(agent)
+  if (!key) return []
+  return state.modelsByAgent.get(key) ?? []
+}
+
+function isLoadingAgent(agent: string): boolean {
+  const key = effectiveAgentForCatalog(agent)
+  return state.loadingAgents.has(key) || state.loadingAgents.has('')
+}
+
+function shortAgentName(agentId: string): string {
+  const found = state.agents.find((a) => a.id === agentId)
+  if (found) return found.name
+  return agentId
+}
+
+function resolveModelOption(agent: string, modelId: string): ModelOption | null {
+  const models = modelsForAgent(agent)
+  if (modelId) {
+    const exact = models.find((m) => m.id === modelId)
+    if (exact) return exact
+  }
+  return models.find((m) => m.isDefault) ?? models[0] ?? null
+}
+
+function formatLaunchSummary(
+  agent: string,
+  model: string,
+  effort: string
+): { text: string; tooltip: string } {
+  const resolvedAgent = effectiveAgentForCatalog(agent)
+  const agentLabel = resolvedAgent ? shortAgentName(resolvedAgent) : '自动 Agent'
+  const models = modelsForAgent(resolvedAgent)
+  const exactModel = model ? models.find((m) => m.id === model) ?? null : null
+  const defaultModel = models.find((m) => m.isDefault) ?? models[0] ?? null
+  const activeModel = exactModel ?? (model ? null : defaultModel)
+
+  const modelLabel = exactModel?.label || model || defaultModel?.label || '默认模型'
+  const effectiveEffort = effort || activeModel?.defaultEffort || ''
+  const effortObj = effectiveEffort
+    ? activeModel?.efforts.find((e) => e.value === effectiveEffort) ?? null
+    : null
+  const effortLabel = effortObj?.label || effectiveEffort
+
+  const parts = [agentLabel, modelLabel]
+  if (effortLabel) parts.push(effortLabel)
+
+  const lines = [
+    `Agent: ${agentLabel}${agent ? '' : '（默认）'}`,
+    `模型: ${modelLabel}${model ? '' : '（默认）'}`,
+    `思考强度: ${effortLabel || '默认'}${effort ? '' : '（默认）'}`
+  ]
+  return {
+    text: parts.join(' · '),
+    tooltip: lines.join('\n')
+  }
+}
+
+function populateLaunchSelects(
+  els: {
+    agentSelect: HTMLSelectElement
+    modelSelect: HTMLSelectElement
+    effortSelect: HTMLSelectElement
+  },
+  config: LaunchConfig,
+  compactLabels = false
+): void {
+  const loading = isLoadingAgent(config.agent)
+
+  // Agent select
+  els.agentSelect.replaceChildren()
+  if (state.agents.length === 0) {
+    const opt = document.createElement('option')
+    opt.value = config.agent || ''
+    opt.textContent = config.agent || (loading ? '加载中…' : compactLabels ? '自动 Agent' : '自动（Orca 默认）')
+    els.agentSelect.appendChild(opt)
+    els.agentSelect.disabled = loading
+  } else {
+    els.agentSelect.disabled = false
+    const autoOpt = document.createElement('option')
+    const defAgent = state.agents.find((a) => a.isDefault)
+    autoOpt.value = ''
+    autoOpt.textContent = defAgent
+      ? compactLabels
+        ? `${defAgent.name} (默认)`
+        : `自动 (${defAgent.name})`
+      : '自动'
+    els.agentSelect.appendChild(autoOpt)
+
+    for (const agent of state.agents) {
+      const opt = document.createElement('option')
+      opt.value = agent.id
+      opt.textContent = agent.isDefault && !compactLabels ? `${agent.name} · 默认` : agent.name
+      els.agentSelect.appendChild(opt)
+    }
+    if (config.agent && !state.agents.some((a) => a.id === config.agent)) {
+      const customOpt = document.createElement('option')
+      customOpt.value = config.agent
+      customOpt.textContent = config.agent
+      els.agentSelect.appendChild(customOpt)
+    }
+    els.agentSelect.value = config.agent
+  }
+
+  // Model select
+  els.modelSelect.replaceChildren()
+  const models = modelsForAgent(config.agent)
+  const defaultModel = models.find((m) => m.isDefault)
+  const modelAutoOpt = document.createElement('option')
+  modelAutoOpt.value = ''
+  if (defaultModel) {
+    modelAutoOpt.textContent = compactLabels
+      ? `${defaultModel.label} (默认)`
+      : `跟随默认 (${defaultModel.label})`
+  } else {
+    modelAutoOpt.textContent = loading ? '模型加载中…' : compactLabels ? '默认模型' : '跟随 Agent 默认'
+  }
+  els.modelSelect.appendChild(modelAutoOpt)
+
+  for (const model of models) {
+    const opt = document.createElement('option')
+    opt.value = model.id
+    opt.textContent = model.label
+    els.modelSelect.appendChild(opt)
+  }
+  if (config.model && !models.some((m) => m.id === config.model)) {
+    const customOpt = document.createElement('option')
+    customOpt.value = config.model
+    customOpt.textContent = config.model
+    els.modelSelect.appendChild(customOpt)
+  }
+  els.modelSelect.value = config.model
+  els.modelSelect.disabled = loading && models.length === 0
+  const selectedModelOpt = els.modelSelect.selectedOptions[0]
+  els.modelSelect.title = selectedModelOpt?.textContent || '模型'
+
+  // Effort select
+  els.effortSelect.replaceChildren()
+  const activeModel = resolveModelOption(config.agent, config.model)
+  const efforts = activeModel?.efforts ?? []
+  const effortAutoOpt = document.createElement('option')
+  effortAutoOpt.value = ''
+  if (activeModel?.defaultEffort) {
+    const defEffLabel =
+      efforts.find((e) => e.value === activeModel.defaultEffort)?.label || activeModel.defaultEffort
+    effortAutoOpt.textContent = compactLabels
+      ? `${defEffLabel} (默认)`
+      : `跟随模型默认 (${defEffLabel})`
+  } else {
+    effortAutoOpt.textContent = compactLabels ? '默认思考' : '跟随模型默认'
+  }
+  els.effortSelect.appendChild(effortAutoOpt)
+
+  for (const eff of efforts) {
+    const opt = document.createElement('option')
+    opt.value = eff.value
+    opt.textContent = eff.label
+    els.effortSelect.appendChild(opt)
+  }
+  if (config.effort && !efforts.some((e) => e.value === config.effort)) {
+    const customOpt = document.createElement('option')
+    customOpt.value = config.effort
+    customOpt.textContent = config.effort
+    els.effortSelect.appendChild(customOpt)
+  }
+  els.effortSelect.value = config.effort
+  els.effortSelect.disabled = efforts.length === 0 && !config.effort
+}
+
+function nextConfigAfterModelChange(
+  prev: LaunchConfig,
+  nextModel: string
+): LaunchConfig {
+  const models = modelsForAgent(prev.agent)
+  const candidateModel = nextModel
+    ? models.find((m) => m.id === nextModel)
+    : models.find((m) => m.isDefault) ?? models[0]
+  const validEffort =
+    !prev.effort ||
+    !candidateModel ||
+    candidateModel.efforts.some((e) => e.value === prev.effort)
+  return {
+    agent: prev.agent,
+    model: nextModel,
+    effort: validEffort ? prev.effort : ''
+  }
 }
 
 function renderProjectSelect(): void {
@@ -270,126 +541,88 @@ function renderFilterSelect(): void {
   elFilterSelect.value = state.uiPrefs.filter
 }
 
-function selectedModelOption(): ModelOption | null {
-  const models = state.catalog?.models ?? []
-  if (state.launchDefaults.model) {
-    const exact = models.find((m) => m.id === state.launchDefaults.model)
-    if (exact) return exact
-  }
-  return models.find((m) => m.isDefault) ?? models[0] ?? null
-}
-
-function shortAgentName(agentId: string): string {
-  const found = state.catalog?.agents.find((a) => a.id === agentId)
-  if (found) return found.name
-  return agentId
-}
-
 function renderLaunchConfig(): void {
   elLaunchConfigPanel.classList.toggle('hidden', !state.configOpen)
   elLaunchConfigToggle.classList.toggle('active', state.configOpen)
   elLaunchConfigToggle.setAttribute('aria-expanded', String(state.configOpen))
 
-  const activeAgent = state.launchDefaults.agent || state.catalog?.selectedAgent || ''
+  const activeAgent = effectiveAgentForCatalog(state.launchDefaults.agent)
   const parts: string[] = []
   if (activeAgent) parts.push(shortAgentName(activeAgent))
   if (state.launchDefaults.effort) parts.push(state.launchDefaults.effort)
   elLaunchConfigSummary.textContent = parts.length > 0 ? parts.join(' · ') : '启动设置'
 
-  if (state.catalogLoading) {
+  const loadingDefault = isLoadingAgent(state.launchDefaults.agent)
+  const modelsError = activeAgent ? state.modelsErrorByAgent.get(activeAgent) : null
+
+  if (loadingDefault) {
     elLaunchConfigStatus.textContent = '正在读取本机 Orca Agent 与模型列表…'
     elLaunchConfigStatus.classList.remove('hidden')
-  } else if (state.catalog && !state.catalog.available) {
+  } else if (state.catalogLoadedOnce && !state.catalogAvailable) {
     elLaunchConfigStatus.textContent =
-      state.catalog.error || '未能读取本地 Agent 列表，可直接使用任务卡片上的「复制」按钮。'
+      state.catalogError || '未能读取本地 Agent 列表，可直接使用任务卡片上的「复制」按钮。'
     elLaunchConfigStatus.classList.remove('hidden')
-  } else if (state.catalog?.modelsError) {
-    elLaunchConfigStatus.textContent = `模型列表读取失败：${state.catalog.modelsError}`
+  } else if (modelsError) {
+    elLaunchConfigStatus.textContent = `模型列表读取失败：${modelsError}`
     elLaunchConfigStatus.classList.remove('hidden')
   } else {
     elLaunchConfigStatus.classList.add('hidden')
   }
 
-  // Agent select
-  elAgentSelect.replaceChildren()
-  const agents = state.catalog?.agents ?? []
-  if (agents.length === 0) {
-    const opt = document.createElement('option')
-    opt.value = state.launchDefaults.agent || ''
-    opt.textContent = state.launchDefaults.agent || (state.catalogLoading ? '加载中…' : '自动（Orca 默认）')
-    elAgentSelect.appendChild(opt)
-    elAgentSelect.disabled = state.catalogLoading
-  } else {
-    elAgentSelect.disabled = false
-    const autoOpt = document.createElement('option')
-    const defaultAgent = agents.find((a) => a.isDefault)
-    autoOpt.value = ''
-    autoOpt.textContent = defaultAgent ? `自动 (${defaultAgent.name})` : '自动'
-    elAgentSelect.appendChild(autoOpt)
+  populateLaunchSelects(
+    {
+      agentSelect: elAgentSelect,
+      modelSelect: elModelSelect,
+      effortSelect: elEffortSelect
+    },
+    state.launchDefaults,
+    false
+  )
+}
 
-    for (const agent of agents) {
-      const opt = document.createElement('option')
-      opt.value = agent.id
-      opt.textContent = agent.isDefault ? `${agent.name} · 默认` : agent.name
-      elAgentSelect.appendChild(opt)
-    }
-    elAgentSelect.value = agents.some((a) => a.id === state.launchDefaults.agent)
-      ? state.launchDefaults.agent
-      : ''
-  }
+function renderComposerLaunchBar(): void {
+  const current = getComposerLaunch()
+  populateLaunchSelects(
+    {
+      agentSelect: elComposerAgentSelect,
+      modelSelect: elComposerModelSelect,
+      effortSelect: elComposerEffortSelect
+    },
+    current,
+    true
+  )
+  const modified = isComposerLaunchModified()
+  elComposerLaunchReset.classList.toggle('modified', modified)
+  elComposerLaunchReset.disabled = !modified
+  elComposerLaunchReset.title = modified
+    ? '恢复为右上角默认启动配置'
+    : '当前已与右上角默认启动配置一致'
+}
 
-  // Model select
-  elModelSelect.replaceChildren()
-  const models = state.catalog?.models ?? []
-  const defaultModel = models.find((m) => m.isDefault)
-  const modelAutoOpt = document.createElement('option')
-  modelAutoOpt.value = ''
-  modelAutoOpt.textContent = defaultModel ? `跟随默认 (${defaultModel.label})` : '跟随 Agent 默认'
-  elModelSelect.appendChild(modelAutoOpt)
-
-  for (const model of models) {
-    const opt = document.createElement('option')
-    opt.value = model.id
-    opt.textContent = model.label
-    elModelSelect.appendChild(opt)
-  }
-  if (state.launchDefaults.model && !models.some((m) => m.id === state.launchDefaults.model)) {
-    const customOpt = document.createElement('option')
-    customOpt.value = state.launchDefaults.model
-    customOpt.textContent = state.launchDefaults.model
-    elModelSelect.appendChild(customOpt)
-  }
-  elModelSelect.value = state.launchDefaults.model
-  elModelSelect.disabled = state.catalogLoading && models.length === 0
-
-  // Effort select
-  elEffortSelect.replaceChildren()
-  const activeModel = selectedModelOption()
-  const efforts = activeModel?.efforts ?? []
-  const effortAutoOpt = document.createElement('option')
-  effortAutoOpt.value = ''
-  effortAutoOpt.textContent = activeModel?.defaultEffort
-    ? `跟随模型默认 (${activeModel.defaultEffort})`
-    : '跟随模型默认'
-  elEffortSelect.appendChild(effortAutoOpt)
-
-  for (const eff of efforts) {
-    const opt = document.createElement('option')
-    opt.value = eff.value
-    opt.textContent = eff.label
-    elEffortSelect.appendChild(opt)
-  }
-  if (state.launchDefaults.effort && !efforts.some((e) => e.value === state.launchDefaults.effort)) {
-    const customOpt = document.createElement('option')
-    customOpt.value = state.launchDefaults.effort
-    customOpt.textContent = state.launchDefaults.effort
-    elEffortSelect.appendChild(customOpt)
-  }
-  elEffortSelect.value = state.launchDefaults.effort
-  elEffortSelect.disabled = efforts.length === 0 && !state.launchDefaults.effort
+function refreshActiveEditFormSelects(): void {
+  if (!state.editingId || !state.editDraft) return
+  const agentSel = elBoard.querySelector<HTMLSelectElement>('[data-edit-launch="agent"]')
+  const modelSel = elBoard.querySelector<HTMLSelectElement>('[data-edit-launch="model"]')
+  const effortSel = elBoard.querySelector<HTMLSelectElement>('[data-edit-launch="effort"]')
+  if (!agentSel || !modelSel || !effortSel) return
+  populateLaunchSelects(
+    { agentSelect: agentSel, modelSelect: modelSel, effortSelect: effortSel },
+    state.editDraft.launchConfig,
+    false
+  )
 }
 
 function buildEditForm(task: TaskItem): HTMLElement {
+  if (!state.editDraft || state.editDraft.id !== task.id) {
+    state.editDraft = {
+      id: task.id,
+      title: task.title,
+      prompt: task.prompt,
+      launchConfig: resolveEffectiveLaunchConfig(task.launchConfig, state.launchDefaults)
+    }
+  }
+  const draft = state.editDraft
+
   const form = document.createElement('form')
   form.className = 'edit-form'
 
@@ -398,12 +631,106 @@ function buildEditForm(task: TaskItem): HTMLElement {
   titleInput.type = 'text'
   titleInput.maxLength = 160
   titleInput.placeholder = '标题（选填）'
-  titleInput.value = task.title
+  titleInput.value = draft.title
+  titleInput.addEventListener('input', () => {
+    draft.title = titleInput.value
+  })
 
   const promptArea = document.createElement('textarea')
   promptArea.className = 'edit-textarea'
   promptArea.placeholder = '任务提示词'
-  promptArea.value = task.prompt
+  promptArea.value = draft.prompt
+  promptArea.addEventListener('input', () => {
+    draft.prompt = promptArea.value
+  })
+
+  const launchSection = document.createElement('div')
+  launchSection.className = 'edit-launch-section'
+
+  const launchHead = document.createElement('div')
+  launchHead.className = 'card-launch-editor-head'
+
+  const launchTitle = document.createElement('span')
+  launchTitle.className = 'card-launch-editor-title'
+  launchTitle.textContent = '启动配置（仅当前任务）'
+
+  const resetDefaultBtn = document.createElement('button')
+  resetDefaultBtn.type = 'button'
+  resetDefaultBtn.className = 'ghost-xs-btn'
+  resetDefaultBtn.textContent = '恢复默认'
+  resetDefaultBtn.title = '恢复为右上角默认启动配置'
+
+  launchHead.append(launchTitle, resetDefaultBtn)
+
+  const grid = document.createElement('div')
+  grid.className = 'card-launch-grid'
+
+  const createField = (labelText: string, dataKey: string): HTMLSelectElement => {
+    const row = document.createElement('label')
+    row.className = 'field-row'
+    const lbl = document.createElement('span')
+    lbl.className = 'field-label'
+    lbl.textContent = labelText
+    const sel = document.createElement('select')
+    sel.className = 'select compact-select'
+    sel.dataset.editLaunch = dataKey
+    sel.setAttribute('aria-label', labelText)
+    row.append(lbl, sel)
+    grid.appendChild(row)
+    return sel
+  }
+
+  const editAgentSelect = createField('Agent', 'agent')
+  const editModelSelect = createField('模型', 'model')
+  const editEffortSelect = createField('思考', 'effort')
+
+  const syncSelects = () => {
+    populateLaunchSelects(
+      {
+        agentSelect: editAgentSelect,
+        modelSelect: editModelSelect,
+        effortSelect: editEffortSelect
+      },
+      draft.launchConfig,
+      false
+    )
+  }
+  syncSelects()
+
+  if (!state.modelsByAgent.has(effectiveAgentForCatalog(draft.launchConfig.agent))) {
+    void ensureAgentCatalog(draft.launchConfig.agent, false)
+  }
+
+  editAgentSelect.addEventListener('change', () => {
+    draft.launchConfig = {
+      agent: editAgentSelect.value,
+      model: '',
+      effort: ''
+    }
+    syncSelects()
+    void ensureAgentCatalog(draft.launchConfig.agent, false)
+  })
+
+  editModelSelect.addEventListener('change', () => {
+    draft.launchConfig = nextConfigAfterModelChange(draft.launchConfig, editModelSelect.value)
+    syncSelects()
+  })
+
+  editEffortSelect.addEventListener('change', () => {
+    draft.launchConfig = {
+      ...draft.launchConfig,
+      effort: editEffortSelect.value
+    }
+    syncSelects()
+  })
+
+  resetDefaultBtn.addEventListener('click', () => {
+    draft.launchConfig = { ...state.launchDefaults }
+    syncSelects()
+    void ensureAgentCatalog(draft.launchConfig.agent, false)
+  })
+
+  launchSection.append(launchHead, grid)
 
   const actions = document.createElement('div')
   actions.className = 'edit-actions'
@@ -414,6 +741,7 @@ function buildEditForm(task: TaskItem): HTMLElement {
   cancelBtn.textContent = '取消'
   cancelBtn.addEventListener('click', () => {
     state.editingId = null
+    state.editDraft = null
     renderBoard()
   })
 
@@ -434,10 +762,12 @@ function buildEditForm(task: TaskItem): HTMLElement {
       const res = await orca.plugin.request('tasks.update', {
         id: task.id,
         title: nextTitle,
-        prompt: nextPrompt
+        prompt: nextPrompt,
+        launchConfig: { ...draft.launchConfig }
       })
       state.tasks = res.tasks
       state.editingId = null
+      state.editDraft = null
       renderAll()
     } catch (err) {
       showToast(err instanceof Error ? err.message : '保存失败', true)
@@ -457,6 +787,7 @@ function buildEditForm(task: TaskItem): HTMLElement {
     } else if (e.key === 'Escape') {
       e.preventDefault()
       state.editingId = null
+      state.editDraft = null
       renderBoard()
     }
   }
@@ -464,13 +795,104 @@ function buildEditForm(task: TaskItem): HTMLElement {
   promptArea.addEventListener('keydown', onKeyDown)
 
   actions.append(cancelBtn, saveBtn)
-  form.append(titleInput, promptArea, actions)
+  form.append(titleInput, promptArea, launchSection, actions)
 
   queueMicrotask(() => {
     promptArea.focus()
     promptArea.setSelectionRange(promptArea.value.length, promptArea.value.length)
   })
   return form
+}
+
+function buildInlineLaunchEditor(task: TaskItem): HTMLElement {
+  const currentConfig = resolveEffectiveLaunchConfig(task.launchConfig, state.launchDefaults)
+  const box = document.createElement('div')
+  box.className = 'card-launch-editor'
+  box.addEventListener('click', (e) => e.stopPropagation())
+
+  const head = document.createElement('div')
+  head.className = 'card-launch-editor-head'
+
+  const title = document.createElement('span')
+  title.className = 'card-launch-editor-title'
+  title.textContent = '修改此任务的启动配置'
+
+  const headActions = document.createElement('div')
+  headActions.className = 'card-launch-editor-actions'
+
+  const resetBtn = document.createElement('button')
+  resetBtn.type = 'button'
+  resetBtn.className = 'ghost-xs-btn'
+  resetBtn.textContent = '恢复默认'
+  resetBtn.title = '恢复为右上角默认启动配置'
+  resetBtn.addEventListener('click', () => {
+    void updateTaskLaunchConfig(task.id, null)
+  })
+
+  const closeBtn = document.createElement('button')
+  closeBtn.type = 'button'
+  closeBtn.className = 'ghost-xs-btn'
+  closeBtn.textContent = '收起'
+  closeBtn.addEventListener('click', () => {
+    state.configuringTaskId = null
+    renderBoard()
+  })
+
+  headActions.append(resetBtn, closeBtn)
+  head.append(title, headActions)
+
+  const grid = document.createElement('div')
+  grid.className = 'card-launch-grid'
+
+  const makeRow = (labelText: string): HTMLSelectElement => {
+    const row = document.createElement('label')
+    row.className = 'field-row'
+    const lbl = document.createElement('span')
+    lbl.className = 'field-label'
+    lbl.textContent = labelText
+    const sel = document.createElement('select')
+    sel.className = 'select compact-select'
+    sel.setAttribute('aria-label', labelText)
+    row.append(lbl, sel)
+    grid.appendChild(row)
+    return sel
+  }
+
+  const agentSel = makeRow('Agent')
+  const modelSel = makeRow('模型')
+  const effortSel = makeRow('思考')
+
+  populateLaunchSelects(
+    { agentSelect: agentSel, modelSelect: modelSel, effortSelect: effortSel },
+    currentConfig,
+    false
+  )
+
+  agentSel.addEventListener('change', () => {
+    const next: LaunchConfig = {
+      agent: agentSel.value,
+      model: '',
+      effort: ''
+    }
+    void updateTaskLaunchConfig(task.id, next)
+    void ensureAgentCatalog(next.agent, false)
+  })
+
+  modelSel.addEventListener('change', () => {
+    const next = nextConfigAfterModelChange(currentConfig, modelSel.value)
+    void updateTaskLaunchConfig(task.id, next)
+  })
+
+  effortSel.addEventListener('change', () => {
+    const next: LaunchConfig = {
+      ...currentConfig,
+      effort: effortSel.value
+    }
+    void updateTaskLaunchConfig(task.id, next)
+  })
+
+  box.append(head, grid)
+  return box
 }
 
 function buildCard(task: TaskItem, index: number): HTMLElement {
@@ -487,8 +909,12 @@ function buildCard(task: TaskItem, index: number): HTMLElement {
     return card
   }
 
-  card.draggable = true
+  card.draggable = state.configuringTaskId !== task.id
   card.addEventListener('dragstart', (e) => {
+    if (state.configuringTaskId === task.id) {
+      e.preventDefault()
+      return
+    }
     state.draggingId = task.id
     card.classList.add('dragging')
     if (e.dataTransfer) {
@@ -531,12 +957,12 @@ function buildCard(task: TaskItem, index: number): HTMLElement {
     const checkBtn = document.createElement('button')
     checkBtn.type = 'button'
     checkBtn.className = task.status === 'done' ? 'check-btn checked' : 'check-btn'
-    checkBtn.title = task.status === 'done' ? '取消完成，移回待办' : '勾选标记为已完成'
+    checkBtn.title = task.status === 'done' ? '取消完成，退回进行中' : '勾选标记为已完成'
     checkBtn.setAttribute('aria-label', checkBtn.title)
     checkBtn.appendChild(createSvg('M20 6L9 17l-5-5'))
     checkBtn.addEventListener('click', (e) => {
       e.stopPropagation()
-      const nextStatus: TaskStatus = task.status === 'done' ? 'todo' : 'done'
+      const nextStatus: TaskStatus = task.status === 'done' ? 'doing' : 'done'
       void changeTaskStatus(task.id, nextStatus)
     })
     mainRow.appendChild(checkBtn)
@@ -557,7 +983,9 @@ function buildCard(task: TaskItem, index: number): HTMLElement {
   })
   body.addEventListener('dblclick', (e) => {
     e.stopPropagation()
+    state.configuringTaskId = null
     state.editingId = task.id
+    state.editDraft = null
     renderBoard()
   })
 
@@ -593,15 +1021,65 @@ function buildCard(task: TaskItem, index: number): HTMLElement {
     projPill.textContent = projectNameById(task.projectId)
     metaPills.push(projPill)
   }
-  if (task.status === 'doing' && task.lastLaunch?.agent) {
+
+  if (task.status === 'todo') {
+    const eff = resolveEffectiveLaunchConfig(task.launchConfig, state.launchDefaults)
+    const isCustom = !launchConfigsEqual(eff, state.launchDefaults)
+    const isOpen = state.configuringTaskId === task.id
+    const summary = formatLaunchSummary(eff.agent, eff.model, eff.effort)
+
+    const launchPill = document.createElement('button')
+    launchPill.type = 'button'
+    launchPill.className = [
+      'meta-pill',
+      'launch-pill',
+      isCustom ? 'custom' : '',
+      isOpen ? 'open' : ''
+    ]
+      .filter(Boolean)
+      .join(' ')
+    launchPill.title = `${summary.tooltip}\n点击修改此任务的启动配置`
+    launchPill.setAttribute('aria-expanded', String(isOpen))
+    launchPill.appendChild(
+      createSvg(
+        'M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M2 14h4M10 8h4M18 16h4',
+        'ico-xs'
+      )
+    )
+    const textSpan = document.createElement('span')
+    textSpan.textContent = summary.text
+    launchPill.appendChild(textSpan)
+    launchPill.addEventListener('click', (e) => {
+      e.stopPropagation()
+      const nextOpen = state.configuringTaskId !== task.id
+      state.configuringTaskId = nextOpen ? task.id : null
+      renderBoard()
+      if (nextOpen) {
+        void ensureAgentCatalog(eff.agent, false)
+      }
+    })
+    metaPills.push(launchPill)
+  } else if (task.lastLaunch?.agent) {
+    const summary = formatLaunchSummary(
+      task.lastLaunch.agent,
+      task.lastLaunch.model ?? '',
+      task.lastLaunch.effort ?? ''
+    )
     const launchPill = document.createElement('span')
     launchPill.className = 'meta-pill accent'
-    const labelParts = [shortAgentName(task.lastLaunch.agent)]
-    if (task.lastLaunch.effort) labelParts.push(task.lastLaunch.effort)
-    launchPill.textContent = labelParts.join(' · ')
-    if (task.lastLaunch.model) launchPill.title = task.lastLaunch.model
+    launchPill.textContent = summary.text
+    launchPill.title = summary.tooltip
+    metaPills.push(launchPill)
+  } else if (task.launchConfig) {
+    const eff = resolveEffectiveLaunchConfig(task.launchConfig, state.launchDefaults)
+    const summary = formatLaunchSummary(eff.agent, eff.model, eff.effort)
+    const launchPill = document.createElement('span')
+    launchPill.className = 'meta-pill'
+    launchPill.textContent = summary.text
+    launchPill.title = summary.tooltip
     metaPills.push(launchPill)
   }
+
   if (metaPills.length > 0) {
     const meta = document.createElement('div')
     meta.className = 'card-meta'
@@ -611,6 +1089,10 @@ function buildCard(task: TaskItem, index: number): HTMLElement {
 
   mainRow.appendChild(body)
   card.appendChild(mainRow)
+
+  if (task.status === 'todo' && state.configuringTaskId === task.id) {
+    card.appendChild(buildInlineLaunchEditor(task))
+  }
 
   const actions = document.createElement('div')
   actions.className = 'card-actions'
@@ -624,7 +1106,9 @@ function buildCard(task: TaskItem, index: number): HTMLElement {
     launchBtn.className = 'action-btn launch-btn'
     const launching = state.launchingIds.has(task.id)
     launchBtn.disabled = launching
-    launchBtn.title = '在当前工作区新开 Chat 发送提示词，并移入进行中'
+    const eff = resolveEffectiveLaunchConfig(task.launchConfig, state.launchDefaults)
+    const summary = formatLaunchSummary(eff.agent, eff.model, eff.effort)
+    launchBtn.title = `在当前工作区新开 Chat 发送提示词并移入进行中\n${summary.tooltip}`
     launchBtn.appendChild(createSvg('M6 4l14 8-14 8V4z'))
     const label = document.createElement('span')
     label.textContent = launching ? '启动中…' : '启动'
@@ -634,6 +1118,34 @@ function buildCard(task: TaskItem, index: number): HTMLElement {
       void launchTask(task)
     })
     leftActions.appendChild(launchBtn)
+  } else if (task.status === 'doing') {
+    const completeBtn = document.createElement('button')
+    completeBtn.type = 'button'
+    completeBtn.className = 'action-btn complete-btn'
+    completeBtn.title = '标记为已完成'
+    completeBtn.appendChild(createSvg('M20 6L9 17l-5-5'))
+    const label = document.createElement('span')
+    label.textContent = '完成'
+    completeBtn.appendChild(label)
+    completeBtn.addEventListener('click', (e) => {
+      e.stopPropagation()
+      void changeTaskStatus(task.id, 'done')
+    })
+    leftActions.appendChild(completeBtn)
+  } else if (task.status === 'done') {
+    const reopenBtn = document.createElement('button')
+    reopenBtn.type = 'button'
+    reopenBtn.className = 'action-btn'
+    reopenBtn.title = '退回到进行中'
+    reopenBtn.appendChild(createSvg('M19 12H5M11 19l-7-7 7-7'))
+    const label = document.createElement('span')
+    label.textContent = '退回进行中'
+    reopenBtn.appendChild(label)
+    reopenBtn.addEventListener('click', (e) => {
+      e.stopPropagation()
+      void changeTaskStatus(task.id, 'doing')
+    })
+    leftActions.appendChild(reopenBtn)
   }
 
   const copyBtn = document.createElement('button')
@@ -692,7 +1204,11 @@ function buildCard(task: TaskItem, index: number): HTMLElement {
     pinBtn.className = task.pinned ? 'icon-btn pinned' : 'icon-btn'
     pinBtn.title = task.pinned ? '取消置顶' : '置顶待办'
     pinBtn.setAttribute('aria-label', pinBtn.title)
-    pinBtn.appendChild(createSvg('M12 17v5M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16h14v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z'))
+    pinBtn.appendChild(
+      createSvg(
+        'M12 17v5M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16h14v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z'
+      )
+    )
     pinBtn.addEventListener('click', (e) => {
       e.stopPropagation()
       void toggleTaskPinned(task)
@@ -708,7 +1224,9 @@ function buildCard(task: TaskItem, index: number): HTMLElement {
   editBtn.appendChild(createSvg('M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z'))
   editBtn.addEventListener('click', (e) => {
     e.stopPropagation()
+    state.configuringTaskId = null
     state.editingId = task.id
+    state.editDraft = null
     renderBoard()
   })
   rightActions.appendChild(editBtn)
@@ -762,8 +1280,7 @@ function bindDropTarget(target: HTMLElement, status: TaskStatus): void {
 function renderBoard(): void {
   elBoard.replaceChildren()
   const filter = state.uiPrefs.filter
-  const statusesToShow: readonly TaskStatus[] =
-    filter === 'all' ? SECTION_ORDER : [filter]
+  const statusesToShow: readonly TaskStatus[] = filter === 'all' ? SECTION_ORDER : [filter]
 
   for (const status of statusesToShow) {
     const items = tasksByStatus(status)
@@ -842,7 +1359,18 @@ function renderAll(): void {
   renderProjectSelect()
   renderFilterSelect()
   renderLaunchConfig()
+  renderComposerLaunchBar()
   renderBoard()
+}
+
+function renderCatalogDependentViews(): void {
+  renderLaunchConfig()
+  renderComposerLaunchBar()
+  if (state.editingId) {
+    refreshActiveEditFormSelects()
+  } else {
+    renderBoard()
+  }
 }
 
 async function loadBoard(): Promise<void> {
@@ -853,6 +1381,7 @@ async function loadBoard(): Promise<void> {
     state.tasks = snapshot.tasks
     state.launchDefaults = snapshot.launchDefaults
     state.uiPrefs = snapshot.uiPrefs
+    applyComposerHeight(state.uiPrefs.composerHeight)
     if (state.followActiveProject) {
       state.selectedProjectId = activeProjectIdOrInbox()
     }
@@ -862,36 +1391,79 @@ async function loadBoard(): Promise<void> {
   }
 }
 
-async function loadCatalog(agent?: string, refresh = false): Promise<void> {
-  state.catalogLoading = true
-  renderLaunchConfig()
+async function ensureAgentCatalog(agent?: string, refresh = false): Promise<void> {
+  const requested = (agent ?? '').trim()
+  const resolvedKey = effectiveAgentForCatalog(requested)
+  const loadKey = requested || resolvedKey || ''
+
+  if (!refresh && state.catalogLoadedOnce && resolvedKey && state.modelsByAgent.has(resolvedKey)) {
+    return
+  }
+  if (state.loadingAgents.has(loadKey)) {
+    return
+  }
+
+  state.loadingAgents.add(loadKey)
+  renderCatalogDependentViews()
   try {
     // Orca's plugin.request strictly validates JSON: never pass keys whose value is `undefined`.
     const payload: { agent?: string; refresh?: boolean } = {}
-    if (agent) payload.agent = agent
+    if (requested) payload.agent = requested
     if (refresh) payload.refresh = true
-    state.catalog = await orca.plugin.request('launch.catalog', payload)
-  } catch (err) {
-    state.catalog = {
-      available: false,
-      error: err instanceof Error ? err.message : '获取 Agent 列表失败',
-      agents: [],
-      selectedAgent: agent || state.launchDefaults.agent || '',
-      models: [],
-      modelsError: null
+    const catalog = await orca.plugin.request('launch.catalog', payload)
+    state.catalogLoadedOnce = true
+    state.catalogAvailable = catalog.available
+    state.catalogError = catalog.error ?? null
+    if (catalog.available) {
+      state.agents = catalog.agents
+      const def = catalog.agents.find((a) => a.isDefault)?.id ?? catalog.selectedAgent
+      if (def) state.defaultCatalogAgent = def
+      if (catalog.selectedAgent) {
+        state.modelsByAgent.set(catalog.selectedAgent, catalog.models)
+        state.modelsErrorByAgent.set(catalog.selectedAgent, catalog.modelsError ?? null)
+      }
     }
+  } catch (err) {
+    state.catalogLoadedOnce = true
+    state.catalogAvailable = false
+    state.catalogError = err instanceof Error ? err.message : '获取 Agent 列表失败'
   } finally {
-    state.catalogLoading = false
-    renderLaunchConfig()
+    state.loadingAgents.delete(loadKey)
+    renderCatalogDependentViews()
   }
+}
+
+async function preloadRelevantCatalogs(refresh = false): Promise<void> {
+  const agentSet = new Set<string>()
+  agentSet.add(state.launchDefaults.agent)
+  agentSet.add(getComposerLaunch().agent)
+  for (const task of visibleTasks()) {
+    if (task.launchConfig?.agent) agentSet.add(task.launchConfig.agent)
+    if (task.lastLaunch?.agent) agentSet.add(task.lastLaunch.agent)
+  }
+
+  // Load default/first agent first to populate state.agents
+  const ordered = Array.from(agentSet)
+  if (ordered.length > 0) {
+    await ensureAgentCatalog(ordered[0], refresh)
+  }
+  const rest = ordered.slice(1).filter((a) => {
+    const key = effectiveAgentForCatalog(a)
+    return refresh || (key && !state.modelsByAgent.has(key))
+  })
+  await Promise.all(rest.map((a) => ensureAgentCatalog(a, refresh)))
 }
 
 async function saveLaunchDefaults(next: LaunchDefaults): Promise<void> {
   state.launchDefaults = next
   renderLaunchConfig()
+  renderComposerLaunchBar()
+  if (!state.editingId) renderBoard()
   try {
     state.launchDefaults = await orca.plugin.request('launch.saveDefaults', next)
     renderLaunchConfig()
+    renderComposerLaunchBar()
+    if (!state.editingId) renderBoard()
   } catch (err) {
     showToast(err instanceof Error ? err.message : '保存启动配置失败', true)
   }
@@ -903,12 +1475,28 @@ async function saveUiPrefs(patch: Partial<UiPrefs>): Promise<void> {
     collapsed: {
       ...state.uiPrefs.collapsed,
       ...(patch.collapsed ?? {})
-    }
+    },
+    composerLaunch:
+      'composerLaunch' in patch ? patch.composerLaunch ?? null : state.uiPrefs.composerLaunch ?? null,
+    composerHeight:
+      'composerHeight' in patch ? patch.composerHeight ?? null : state.uiPrefs.composerHeight ?? null
   }
   renderFilterSelect()
-  renderBoard()
+  renderComposerLaunchBar()
+  if ('filter' in patch || 'collapsed' in patch) {
+    renderBoard()
+  }
+
+  // Never send keys whose value is `undefined` to Orca plugin.request
+  const payload: Partial<UiPrefs> = {}
+  if (patch.filter !== undefined) payload.filter = patch.filter
+  if (patch.collapsed !== undefined) payload.collapsed = patch.collapsed
+  if ('composerLaunch' in patch) payload.composerLaunch = patch.composerLaunch ?? null
+  if ('composerHeight' in patch) payload.composerHeight = patch.composerHeight ?? null
+
   try {
-    state.uiPrefs = await orca.plugin.request('ui.savePrefs', patch)
+    state.uiPrefs = await orca.plugin.request('ui.savePrefs', payload)
+    renderComposerLaunchBar()
   } catch {
     // Keep optimistic local UI state
   }
@@ -924,6 +1512,22 @@ async function toggleSectionCollapse(status: TaskStatus): Promise<void> {
   })
 }
 
+async function updateTaskLaunchConfig(
+  taskId: string,
+  launchConfig: LaunchConfig | null
+): Promise<void> {
+  try {
+    const res = await orca.plugin.request('tasks.update', {
+      id: taskId,
+      launchConfig
+    })
+    state.tasks = res.tasks
+    renderBoard()
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : '更新任务启动配置失败', true)
+  }
+}
+
 async function handleCreateTask(): Promise<void> {
   const title = elComposerTitle.value.trim()
   const prompt = elComposerPrompt.value
@@ -931,17 +1535,18 @@ async function handleCreateTask(): Promise<void> {
 
   elComposerSubmit.disabled = true
   try {
+    const currentLaunch = { ...getComposerLaunch() }
     const res = await orca.plugin.request('tasks.create', {
       projectId: targetCreateProjectId(),
       title,
       prompt,
-      placement: 'top'
+      placement: 'top',
+      launchConfig: currentLaunch
     })
     state.tasks = res.tasks
     elComposerTitle.value = ''
     elComposerPrompt.value = ''
     elComposerTitle.classList.add('hidden')
-    autoResizeTextarea(elComposerPrompt)
     if (state.uiPrefs.collapsed.todo) {
       await saveUiPrefs({ collapsed: { ...state.uiPrefs.collapsed, todo: false } })
     }
@@ -971,19 +1576,32 @@ async function changeTaskStatus(id: string, status: TaskStatus): Promise<void> {
   try {
     const res = await orca.plugin.request('tasks.update', { id, status })
     state.tasks = res.tasks
+    if (state.configuringTaskId === id && status !== 'todo') {
+      state.configuringTaskId = null
+    }
     if (status === 'doing' && state.uiPrefs.collapsed.doing) {
       await saveUiPrefs({ collapsed: { ...state.uiPrefs.collapsed, doing: false } })
+    } else if (status === 'todo' && state.uiPrefs.collapsed.todo) {
+      await saveUiPrefs({ collapsed: { ...state.uiPrefs.collapsed, todo: false } })
     }
     renderAll()
     if (status === 'done') {
       showToast('已标记为已完成')
+    } else if (status === 'doing') {
+      showToast('已移入进行中')
+    } else if (status === 'todo') {
+      showToast('已退回待办')
     }
   } catch (err) {
     showToast(err instanceof Error ? err.message : '更新状态失败', true)
   }
 }
 
-async function reorderTask(id: string, targetStatus: TaskStatus, targetIndex: number): Promise<void> {
+async function reorderTask(
+  id: string,
+  targetStatus: TaskStatus,
+  targetIndex: number
+): Promise<void> {
   try {
     const res = await orca.plugin.request('tasks.reorder', { id, targetStatus, targetIndex })
     state.tasks = res.tasks
@@ -997,7 +1615,13 @@ async function removeTask(id: string): Promise<void> {
   try {
     const res = await orca.plugin.request('tasks.delete', { id })
     state.tasks = res.tasks
-    if (state.editingId === id) state.editingId = null
+    if (state.editingId === id) {
+      state.editingId = null
+      state.editDraft = null
+    }
+    if (state.configuringTaskId === id) {
+      state.configuringTaskId = null
+    }
     renderAll()
   } catch (err) {
     showToast(err instanceof Error ? err.message : '删除失败', true)
@@ -1058,14 +1682,7 @@ async function launchTask(task: TaskItem): Promise<void> {
   state.launchingIds.add(task.id)
   renderBoard()
   try {
-    const payload: { id: string; agent?: string; model?: string; effort?: string } = {
-      id: task.id
-    }
-    if (state.launchDefaults.agent) payload.agent = state.launchDefaults.agent
-    if (state.launchDefaults.model) payload.model = state.launchDefaults.model
-    if (state.launchDefaults.effort) payload.effort = state.launchDefaults.effort
-
-    const res = await orca.plugin.request('tasks.launch', payload, { timeoutMs: 60000 })
+    const res = await orca.plugin.request('tasks.launch', { id: task.id }, { timeoutMs: 60000 })
     if (!res.ok) {
       showToast(res.error || '启动失败，可点「复制」手动发送', true)
       return
@@ -1073,11 +1690,16 @@ async function launchTask(task: TaskItem): Promise<void> {
     if (res.tasks) {
       state.tasks = res.tasks
     }
+    if (state.configuringTaskId === task.id) {
+      state.configuringTaskId = null
+    }
     if (state.uiPrefs.collapsed.doing) {
       await saveUiPrefs({ collapsed: { ...state.uiPrefs.collapsed, doing: false } })
     }
     renderAll()
-    const agentLabel = res.task?.lastLaunch?.agent ? shortAgentName(res.task.lastLaunch.agent) : 'Agent'
+    const agentLabel = res.task?.lastLaunch?.agent
+      ? shortAgentName(res.task.lastLaunch.agent)
+      : 'Agent'
     showToast(`已在当前工作区启动 ${agentLabel} Chat`)
   } catch (err) {
     showToast(err instanceof Error ? err.message : '启动失败，可点「复制」手动发送', true)
@@ -1092,12 +1714,61 @@ function updateComposerState(): void {
   elComposerSubmit.disabled = !hasContent
 }
 
+// Composer vertical resize handle & native textarea resize persistence
+function setupComposerResize(): void {
+  let dragging = false
+  let startY = 0
+  let startHeight = DEFAULT_COMPOSER_HEIGHT
+
+  elComposerResizeHandle.addEventListener('pointerdown', (e) => {
+    dragging = true
+    startY = e.clientY
+    startHeight = elComposerPrompt.getBoundingClientRect().height
+    elComposerResizeHandle.classList.add('resizing')
+    elComposerResizeHandle.setPointerCapture(e.pointerId)
+    e.preventDefault()
+  })
+
+  elComposerResizeHandle.addEventListener('pointermove', (e) => {
+    if (!dragging) return
+    const nextHeight = clampComposerHeight(startHeight + (e.clientY - startY))
+    lastAppliedComposerHeight = nextHeight
+    elComposerPrompt.style.height = `${nextHeight}px`
+  })
+
+  const finishDrag = (e: PointerEvent) => {
+    if (!dragging) return
+    dragging = false
+    elComposerResizeHandle.classList.remove('resizing')
+    if (elComposerResizeHandle.hasPointerCapture(e.pointerId)) {
+      elComposerResizeHandle.releasePointerCapture(e.pointerId)
+    }
+    const finalHeight = clampComposerHeight(elComposerPrompt.getBoundingClientRect().height)
+    schedulePersistComposerHeight(finalHeight)
+  }
+
+  elComposerResizeHandle.addEventListener('pointerup', finishDrag)
+  elComposerResizeHandle.addEventListener('pointercancel', finishDrag)
+
+  // Also capture native textarea resize (bottom-right grabber)
+  const persistIfResized = () => {
+    const current = Math.round(elComposerPrompt.getBoundingClientRect().height)
+    if (Math.abs(current - lastAppliedComposerHeight) >= 2) {
+      lastAppliedComposerHeight = clampComposerHeight(current)
+      schedulePersistComposerHeight(lastAppliedComposerHeight)
+    }
+  }
+  elComposerPrompt.addEventListener('mouseup', persistIfResized)
+  elComposerPrompt.addEventListener('pointerup', persistIfResized)
+}
+
 // Event Wiring
 elProjectSelect.addEventListener('change', () => {
   state.selectedProjectId = elProjectSelect.value
   state.followActiveProject = state.selectedProjectId === activeProjectIdOrInbox()
   state.confirmClearDone = false
   renderAll()
+  void preloadRelevantCatalogs(false)
 })
 
 elFilterSelect.addEventListener('change', () => {
@@ -1108,33 +1779,24 @@ elFilterSelect.addEventListener('change', () => {
 elLaunchConfigToggle.addEventListener('click', () => {
   state.configOpen = !state.configOpen
   renderLaunchConfig()
-  if (state.configOpen && !state.catalog && !state.catalogLoading) {
-    void loadCatalog(state.launchDefaults.agent || undefined, false)
+  if (state.configOpen) {
+    void ensureAgentCatalog(state.launchDefaults.agent, false)
   }
 })
 
 elRefreshCatalogBtn.addEventListener('click', () => {
-  void loadCatalog(state.launchDefaults.agent || undefined, true)
+  void preloadRelevantCatalogs(true)
 })
 
 elAgentSelect.addEventListener('change', async () => {
   const agent = elAgentSelect.value
   await saveLaunchDefaults({ agent, model: '', effort: '' })
-  await loadCatalog(agent || undefined, false)
+  await ensureAgentCatalog(agent, false)
 })
 
 elModelSelect.addEventListener('change', () => {
-  const model = elModelSelect.value
-  const candidateModel = (state.catalog?.models ?? []).find((m) => m.id === model)
-  const validEffort =
-    !state.launchDefaults.effort ||
-    !candidateModel ||
-    candidateModel.efforts.some((e) => e.value === state.launchDefaults.effort)
-  void saveLaunchDefaults({
-    agent: state.launchDefaults.agent,
-    model,
-    effort: validEffort ? state.launchDefaults.effort : ''
-  })
+  const next = nextConfigAfterModelChange(state.launchDefaults, elModelSelect.value)
+  void saveLaunchDefaults(next)
 })
 
 elEffortSelect.addEventListener('change', () => {
@@ -1145,12 +1807,40 @@ elEffortSelect.addEventListener('change', () => {
   })
 })
 
+elComposerAgentSelect.addEventListener('change', async () => {
+  const agent = elComposerAgentSelect.value
+  const next: LaunchConfig = { agent, model: '', effort: '' }
+  await saveUiPrefs({ composerLaunch: next })
+  await ensureAgentCatalog(agent, false)
+})
+
+elComposerModelSelect.addEventListener('change', () => {
+  const current = getComposerLaunch()
+  const next = nextConfigAfterModelChange(current, elComposerModelSelect.value)
+  void saveUiPrefs({ composerLaunch: next })
+})
+
+elComposerEffortSelect.addEventListener('change', () => {
+  const current = getComposerLaunch()
+  const next: LaunchConfig = {
+    agent: current.agent,
+    model: current.model,
+    effort: elComposerEffortSelect.value
+  }
+  void saveUiPrefs({ composerLaunch: next })
+})
+
+elComposerLaunchReset.addEventListener('click', async () => {
+  await saveUiPrefs({ composerLaunch: null })
+  await ensureAgentCatalog(state.launchDefaults.agent, false)
+  showToast('已重置为默认启动配置')
+})
+
 elComposerPrompt.addEventListener('focus', () => {
   elComposerTitle.classList.remove('hidden')
 })
 
 elComposerPrompt.addEventListener('input', () => {
-  autoResizeTextarea(elComposerPrompt)
   updateComposerState()
 })
 
@@ -1189,13 +1879,19 @@ orca.plugin.on('context.changed', ({ context, projects }) => {
 orca.plugin.on('launchDefaults.changed', (defaults) => {
   state.launchDefaults = defaults
   renderLaunchConfig()
+  renderComposerLaunchBar()
+  if (!state.editingId) renderBoard()
 })
 
 orca.plugin.on('uiPrefs.changed', (prefs) => {
   state.uiPrefs = prefs
+  applyComposerHeight(prefs.composerHeight)
   renderFilterSelect()
-  renderBoard()
+  renderComposerLaunchBar()
+  if (!state.editingId) renderBoard()
 })
 
+setupComposerResize()
+
 // Boot
-void loadBoard().then(() => loadCatalog(state.launchDefaults.agent || undefined, false))
+void loadBoard().then(() => preloadRelevantCatalogs(false))

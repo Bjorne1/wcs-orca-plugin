@@ -238,6 +238,53 @@ export async function listAgentModels(
     .filter((m) => m.id.length > 0)
 }
 
+export interface ActiveWorktreeInfo {
+  id: string
+  identityKey: string | null
+  path: string | null
+  projectId: string | null
+  displayName: string | null
+  branch: string | null
+}
+
+export async function getActiveWorktree(
+  options: { runner?: CliRunner; signal?: AbortSignal } = {}
+): Promise<ActiveWorktreeInfo | null> {
+  const runner = options.runner ?? defaultCliRunner
+  try {
+    const { stdout, stderr } = await runner(
+      ['worktree', 'show', '--worktree', 'active', '--json'],
+      { timeoutMs: 8000, signal: options.signal }
+    )
+    const data = parseJsonEnvelope(stdout, stderr)
+    if (data.ok === false) return null
+    const result = (data.result ?? data) as Record<string, unknown>
+    const wt =
+      result.worktree && typeof result.worktree === 'object'
+        ? (result.worktree as Record<string, unknown>)
+        : null
+    if (!wt) return null
+    const identity =
+      wt.identity && typeof wt.identity === 'object'
+        ? (wt.identity as Record<string, unknown>)
+        : null
+    const id = typeof wt.id === 'string' ? wt.id.trim() : ''
+    const identityKey = typeof identity?.key === 'string' && identity.key.trim() ? identity.key.trim() : null
+    const path = typeof wt.path === 'string' && wt.path.trim() ? wt.path.trim() : null
+    if (!id && !identityKey && !path) return null
+    return {
+      id,
+      identityKey,
+      path,
+      projectId: typeof wt.projectId === 'string' && wt.projectId.trim() ? wt.projectId.trim() : null,
+      displayName: typeof wt.displayName === 'string' && wt.displayName.trim() ? wt.displayName.trim() : null,
+      branch: typeof wt.branch === 'string' && wt.branch.trim() ? wt.branch.trim() : null
+    }
+  } catch {
+    return null
+  }
+}
+
 export async function launchAgentChat(
   input: LaunchChatInput,
   options: { runner?: CliRunner; signal?: AbortSignal } = {}

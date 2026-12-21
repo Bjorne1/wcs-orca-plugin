@@ -2,6 +2,7 @@ import type {
   ActiveContext,
   BoardSnapshot,
   LaunchCatalog,
+  LaunchConfig,
   LaunchDefaults,
   ProjectSummary,
   TaskItem,
@@ -22,6 +23,7 @@ declare module 'orca' {
         title?: string
         prompt: string
         placement?: 'top' | 'bottom'
+        launchConfig?: LaunchConfig | null
       }
       output: {
         task: TaskItem
@@ -36,6 +38,7 @@ declare module 'orca' {
         status?: TaskStatus
         pinned?: boolean
         projectId?: string
+        launchConfig?: LaunchConfig | null
       }
       output: {
         task: TaskItem

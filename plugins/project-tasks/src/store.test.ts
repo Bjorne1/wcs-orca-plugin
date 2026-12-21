@@ -6,7 +6,9 @@ import {
   displayTitle,
   launchPromptText,
   normalizeStoredTasks,
+  normalizeUiPrefs,
   reorderTask,
+  resolveEffectiveLaunchConfig,
   updateTask
 } from './store'
 import { ALL_PROJECTS_ID, type TaskItem } from './types'
@@ -109,5 +111,86 @@ describe('store', () => {
     assert.equal(normalized.length, 1)
     assert.equal(normalized[0]?.id, 'ok')
     assert.deepEqual(deleteTask(normalized, 'ok'), [])
+  })
+
+  test('stores and updates per-task launchConfig and supports done -> doing transition', () => {
+    let tasks: TaskItem[] = []
+    const created = createTask(tasks, {
+      id: 't1',
+      projectId: 'p1',
+      prompt: '用 Codex 检查脚本',
+      launchConfig: { agent: 'codex', model: 'gpt-5.3-codex', effort: 'high' },
+      now: 10
+    })
+    tasks = created.tasks
+    assert.deepEqual(created.task.launchConfig, {
+      agent: 'codex',
+      model: 'gpt-5.3-codex',
+      effort: 'high'
+    })
+
+    // Update launchConfig
+    const updated = updateTask(tasks, {
+      id: 't1',
+      launchConfig: { agent: 'claude', model: 'claude-sonnet', effort: 'medium' },
+      now: 20
+    })
+    tasks = updated.tasks
+    assert.deepEqual(updated.task.launchConfig, {
+      agent: 'claude',
+      model: 'claude-sonnet',
+      effort: 'medium'
+    })
+
+    // todo -> doing -> done -> doing
+    tasks = updateTask(tasks, { id: 't1', status: 'doing', now: 30 }).tasks
+    tasks = updateTask(tasks, { id: 't1', status: 'done', now: 40 }).tasks
+    const reopened = updateTask(tasks, { id: 't1', status: 'doing', now: 50 })
+    assert.equal(reopened.task.status, 'doing')
+    assert.equal(reopened.task.startedAt, 50)
+    assert.equal(reopened.task.completedAt, null)
+  })
+
+  test('resolves effective launch config without leaking model/effort across agents', () => {
+    const defaults = { agent: 'claude', model: 'claude-opus', effort: 'high' }
+
+    // Legacy task without launchConfig falls back to global defaults
+    assert.deepEqual(resolveEffectiveLaunchConfig(null, defaults), defaults)
+
+    // Task overrides only agent -> should NOT inherit claude's model/effort
+    assert.deepEqual(
+      resolveEffectiveLaunchConfig({ agent: 'codex', model: '', effort: '' }, defaults),
+      { agent: 'codex', model: '', effort: '' }
+    )
+
+    // Task overrides model under same agent -> should NOT inherit old model's effort
+    assert.deepEqual(
+      resolveEffectiveLaunchConfig({ agent: 'claude', model: 'claude-haiku', effort: '' }, defaults),
+      { agent: 'claude', model: 'claude-haiku', effort: '' }
+    )
+
+    // Task explicitly specifies all fields
+    assert.deepEqual(
+      resolveEffectiveLaunchConfig({ agent: 'codex', model: 'gpt-5', effort: 'medium' }, defaults),
+      { agent: 'codex', model: 'gpt-5', effort: 'medium' }
+    )
+  })
+
+  test('normalizes uiPrefs composerLaunch and clamps composerHeight', () => {
+    const prefs = normalizeUiPrefs({
+      filter: 'todo',
+      collapsed: { todo: false, doing: true, done: true },
+      composerLaunch: { agent: 'codex', model: 'gpt-5', effort: 'low' },
+      composerHeight: 999
+    })
+    assert.deepEqual(prefs.composerLaunch, { agent: 'codex', model: 'gpt-5', effort: 'low' })
+    assert.equal(prefs.composerHeight, 480)
+
+    const resetPrefs = normalizeUiPrefs({
+      composerLaunch: null,
+      composerHeight: 20
+    })
+    assert.equal(resetPrefs.composerLaunch, null)
+    assert.equal(resetPrefs.composerHeight, 80)
   })
 })
