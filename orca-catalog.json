@@ -11,11 +11,43 @@
         "ref": "main",
         "path": "plugins/project-tasks"
       },
-      "description": "轻量项目任务看板：按项目沉淀待办提示词，支持置顶、一键启动当前工作区 Chat（可配默认 Agent/模型/思考模式）或一键复制，三态纵向折叠与快捷勾选完成。",
+      "description": "轻量项目任务看板：按项目沉淀待办提示词，支持置顶、按任务独立配置或临时切换 Agent/模型/思考强度一键启动当前工作区 Chat，支持输入框高度拉伸记忆与三态双向流转。",
       "categories": [
         "panels"
       ],
       "releases": [
+        {
+          "version": "0.2.0",
+          "commit": "b5a943968c161abc7bfa088dce8a8123b70e48d7",
+          "contentHash": "68ce7ddc03b00dd0aed2a84cf006903e5da0c566650bf60d9ae2fc8fd9745710",
+          "execution": "trusted-worker",
+          "minimumOrca": "1.4.291",
+          "name": "Project Tasks",
+          "license": "MIT",
+          "repository": "https://github.com/Bjorne1/wcs-orca-plugin",
+          "contributes": [
+            {
+              "kind": "panels",
+              "name": "任务看板"
+            },
+            {
+              "kind": "events",
+              "name": "workspace.changed"
+            },
+            {
+              "kind": "events",
+              "name": "workspace.created"
+            },
+            {
+              "kind": "events",
+              "name": "workspace.removed"
+            }
+          ],
+          "capabilities": [
+            "storage:own",
+            "workspace:read"
+          ]
+        },
         {
           "version": "0.1.0",
           "commit": "56d40c06c059357de7acd29b06bf8f7aee2921e4",
