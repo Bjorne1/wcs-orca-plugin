@@ -1868,12 +1868,18 @@ orca.plugin.on('board.changed', ({ tasks }) => {
 })
 
 orca.plugin.on('context.changed', ({ context, projects }) => {
+  const prevHostId = state.context.hostId ?? null
   state.context = context
   state.projects = projects
   if (state.followActiveProject) {
     state.selectedProjectId = activeProjectIdOrInbox()
   }
   renderAll()
+  if ((context.hostId ?? null) !== prevHostId) {
+    state.modelsByAgent.clear()
+    state.modelsErrorByAgent.clear()
+    void preloadRelevantCatalogs(false)
+  }
 })
 
 orca.plugin.on('launchDefaults.changed', (defaults) => {

@@ -62,14 +62,53 @@ function stripSelectorPrefix(id: string | null | undefined): string {
   return id.trim().replace(/^(?:identity|id|folder|path):/, '')
 }
 
+function splitRuntimeScopedId(id: string | null | undefined): {
+  hostId: string | null
+  innerId: string
+} {
+  const bare = stripSelectorPrefix(id)
+  if (!bare) return { hostId: null, innerId: '' }
+  if (bare.startsWith('runtime:')) {
+    const firstSep = bare.indexOf('::')
+    if (firstSep > 'runtime:'.length) {
+      return {
+        hostId: bare.slice(0, firstSep),
+        innerId: bare.slice(firstSep + 2)
+      }
+    }
+  }
+  return { hostId: null, innerId: bare }
+}
+
 function extractPathFromCompositeId(id: string | null | undefined): string | null {
   if (!id) return null
-  const bare = stripSelectorPrefix(id)
-  const idx = bare.indexOf('::')
+  const { innerId } = splitRuntimeScopedId(id)
+  const idx = innerId.indexOf('::')
   if (idx < 0) return null
-  const tail = bare.slice(idx + 2).trim()
+  const tail = innerId.slice(idx + 2).trim()
   if (!tail) return null
   return tail
+}
+
+export function environmentFromHostId(hostId: string | null | undefined): string | undefined {
+  const trimmed = hostId?.trim()
+  if (!trimmed || trimmed === 'local' || trimmed.startsWith('ssh:')) {
+    return undefined
+  }
+  if (trimmed.startsWith('runtime:')) {
+    const raw = trimmed.slice('runtime:'.length)
+    if (!raw) return undefined
+    try {
+      const decoded = decodeURIComponent(raw).trim()
+      return decoded && decoded !== 'local' ? decoded : undefined
+    } catch {
+      return raw
+    }
+  }
+  if (trimmed.startsWith('wsl:') || trimmed.startsWith('relayed-wsl:')) {
+    return trimmed
+  }
+  return undefined
 }
 
 function pathMatchesProject(workspacePath: string, projectPath: string): boolean {
@@ -95,7 +134,8 @@ async function resolveProjectsAndContext(orca: OrcaWorkerApi): Promise<{
       id: p.id,
       name: p.name,
       path: p.path,
-      kind: p.kind
+      kind: p.kind,
+      hostId: p.hostId ?? null
     }))
 
   const projectById = new Map(projects.map((p) => [p.id, p]))
@@ -109,7 +149,9 @@ async function resolveProjectsAndContext(orca: OrcaWorkerApi): Promise<{
         workspaceName: null,
         branch: null,
         projectId: null,
-        projectName: null
+        projectName: null,
+        hostId: null,
+        workspaceKind: null
       },
       projects
     }
@@ -117,12 +159,16 @@ async function resolveProjectsAndContext(orca: OrcaWorkerApi): Promise<{
 
   const rawId = rawContext.workspaceId?.trim() || ''
   const rawBareId = stripSelectorPrefix(rawId)
+  const { hostId: scopedHostId, innerId: rawInnerId } = splitRuntimeScopedId(rawId)
   const rawExtractedPath = extractPathFromCompositeId(rawId)
   const rawBranch = normalizeBranch(rawContext.branch)
 
   const matchedWs =
     (rawId ? workspaces.find((w) => w.id === rawId) : undefined) ??
     (rawBareId ? workspaces.find((w) => stripSelectorPrefix(w.id) === rawBareId) : undefined) ??
+    (rawInnerId && rawInnerId !== rawBareId
+      ? workspaces.find((w) => splitRuntimeScopedId(w.id).innerId === rawInnerId)
+      : undefined) ??
     (rawExtractedPath
       ? workspaces.find((w) => normalizePath(w.path) === normalizePath(rawExtractedPath))
       : undefined) ??
@@ -144,7 +190,8 @@ async function resolveProjectsAndContext(orca: OrcaWorkerApi): Promise<{
         id: projectId,
         name: projectName,
         path: matchedWs.path,
-        kind: matchedWs.kind === 'folder' ? 'folder' : 'git'
+        kind: matchedWs.kind === 'folder' ? 'folder' : 'git',
+        hostId: matchedWs.hostId ?? null
       })
     }
   } else if (resolvedPath) {
@@ -159,7 +206,8 @@ async function resolveProjectsAndContext(orca: OrcaWorkerApi): Promise<{
         id: projectId,
         name: projectName,
         path: matchedWs.path,
-        kind: matchedWs.kind === 'folder' ? 'folder' : 'git'
+        kind: matchedWs.kind === 'folder' ? 'folder' : 'git',
+        hostId: matchedWs.hostId ?? null
       })
     } else if (rawId) {
       projectId = rawId
@@ -170,6 +218,11 @@ async function resolveProjectsAndContext(orca: OrcaWorkerApi): Promise<{
     projectName = rawContext.displayName
   }
 
+  const projectHostId = projectId ? projectById.get(projectId)?.hostId ?? null : null
+  const matchedIdHostId = splitRuntimeScopedId(matchedWs?.id).hostId
+  const matchedHostId =
+    matchedWs?.hostId || projectHostId || scopedHostId || matchedIdHostId || null
+
   return {
     context: {
       workspaceId: matchedWs?.id ?? (rawId || null),
@@ -177,7 +230,9 @@ async function resolveProjectsAndContext(orca: OrcaWorkerApi): Promise<{
       workspaceName: rawContext.displayName || matchedWs?.name || null,
       branch: rawContext.branch || matchedWs?.branch || null,
       projectId,
-      projectName
+      projectName,
+      hostId: matchedHostId,
+      workspaceKind: matchedWs?.kind ?? null
     },
     projects
   }
@@ -186,24 +241,37 @@ async function resolveProjectsAndContext(orca: OrcaWorkerApi): Promise<{
 export function worktreeSelectorFromContext(context: ActiveContext): string | undefined {
   const id = context.workspaceId?.trim()
   if (id) {
-    if (
-      id.startsWith('identity:') ||
-      id.startsWith('folder:') ||
-      id.startsWith('id:') ||
-      id.startsWith('path:')
-    ) {
+    if (id.startsWith('identity:') || id.startsWith('folder:') || id.startsWith('path:')) {
       return id
     }
     if (id.startsWith('wt2:')) {
       return `identity:${id}`
     }
-    if (id.includes('::')) {
-      return `id:${id}`
+    if (id.startsWith('id:')) {
+      const inner = id.slice(3)
+      if (!inner.startsWith('runtime:')) {
+        return id
+      }
     }
   }
+
   if (context.workspacePath?.trim()) {
     return `path:${context.workspacePath.trim()}`
   }
+
+  if (id) {
+    const { innerId } = splitRuntimeScopedId(id)
+    if (innerId.startsWith('wt2:')) {
+      return `identity:${innerId}`
+    }
+    if (innerId.includes('::')) {
+      return `id:${innerId}`
+    }
+    if (context.workspaceKind === 'folder') {
+      return `folder:${innerId}`
+    }
+  }
+
   return undefined
 }
 
@@ -267,7 +335,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     return normalizeUiPrefs(await orca.storage.get(UI_PREFS_KEY))
   }
 
-  let cachedAgents: InstalledAgent[] | null = null
+  const cachedAgentsByEnv = new Map<string, InstalledAgent[]>()
   const cachedModels = new Map<string, ModelOption[]>()
 
   async function getLaunchCatalog(
@@ -275,13 +343,34 @@ export default function activate(orca: OrcaWorkerApi): void {
     refresh?: boolean,
     signal?: AbortSignal
   ): Promise<LaunchCatalog> {
-    const defaults = await readLaunchDefaults()
+    const [defaults, { context }] = await Promise.all([
+      readLaunchDefaults(),
+      resolveProjectsAndContext(orca)
+    ])
+    const environment = environmentFromHostId(context.hostId)
+    const envCacheKey = environment ?? 'local'
+
     let agents: InstalledAgent[]
     try {
-      if (!cachedAgents || refresh) {
-        cachedAgents = await listInstalledAgents(cliRunner, signal)
+      if (!cachedAgentsByEnv.has(envCacheKey) || refresh) {
+        let fetched: InstalledAgent[]
+        try {
+          fetched = await listInstalledAgents(cliRunner, signal, { environment })
+        } catch (err) {
+          if (environment) {
+            orca.log(
+              `listInstalledAgents(${environment}) failed, falling back to local: ${
+                err instanceof Error ? err.message : String(err)
+              }`
+            )
+            fetched = await listInstalledAgents(cliRunner, signal)
+          } else {
+            throw err
+          }
+        }
+        cachedAgentsByEnv.set(envCacheKey, fetched)
       }
-      agents = cachedAgents
+      agents = cachedAgentsByEnv.get(envCacheKey) ?? []
     } catch (err) {
       return {
         available: false,
@@ -314,15 +403,51 @@ export default function activate(orca: OrcaWorkerApi): void {
     let models: ModelOption[] = []
     let modelsError: string | null = null
     try {
-      const { context } = await resolveProjectsAndContext(orca)
       const worktreeSelector = worktreeSelectorFromContext(context)
-      const cacheKey = `${selectedAgent}::${worktreeSelector ?? 'host'}`
+      const cacheKey = `${selectedAgent}::${envCacheKey}::${worktreeSelector ?? 'host'}`
       if (!cachedModels.has(cacheKey) || refresh) {
-        const fetched = await listAgentModels(selectedAgent, {
-          worktreeSelector,
-          runner: cliRunner,
-          signal
-        })
+        let fetched: ModelOption[]
+        try {
+          fetched = await listAgentModels(selectedAgent, {
+            worktreeSelector,
+            environment,
+            runner: cliRunner,
+            signal
+          })
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err)
+          if (worktreeSelector && /selector_not_found|worktree|not found/i.test(msg)) {
+            orca.log(
+              `listAgentModels(${selectedAgent}, env=${envCacheKey}, wt=${worktreeSelector}) failed (${msg}), retrying without --worktree`
+            )
+            try {
+              fetched = await listAgentModels(selectedAgent, {
+                environment,
+                runner: cliRunner,
+                signal
+              })
+            } catch (envErr) {
+              if (environment) {
+                fetched = await listAgentModels(selectedAgent, {
+                  runner: cliRunner,
+                  signal
+                })
+              } else {
+                throw envErr
+              }
+            }
+          } else if (environment) {
+            orca.log(
+              `listAgentModels(${selectedAgent}, env=${envCacheKey}) failed (${msg}), retrying on local host`
+            )
+            fetched = await listAgentModels(selectedAgent, {
+              runner: cliRunner,
+              signal
+            })
+          } else {
+            throw err
+          }
+        }
         cachedModels.set(cacheKey, fetched)
       }
       models = cachedModels.get(cacheKey) ?? []
@@ -503,31 +628,59 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
     }
 
+    const environment = environmentFromHostId(context.hostId)
     let worktreeSelector = worktreeSelectorFromContext(context)
-    if (!worktreeSelector) {
+    if (!worktreeSelector && !environment) {
       const activeWt = await getActiveWorktree({ runner: cliRunner, signal })
       worktreeSelector = worktreeSelectorFromActiveInfo(activeWt)
     }
     if (!worktreeSelector) {
       orca.log(
-        `tasks.launch: no worktree selector (workspaceId=${context.workspaceId ?? 'null'}, hasPath=${Boolean(context.workspacePath)})`
+        `tasks.launch: no worktree selector (workspaceId=${context.workspaceId ?? 'null'}, hostId=${context.hostId ?? 'null'}, hasPath=${Boolean(context.workspacePath)})`
       )
       return {
         ok: false,
         error: '当前没有聚焦的工作区，请先点选一个项目工作区后再启动，或直接点击「复制」。'
       }
     }
-    const launched = await launchAgentChat(
+    let launched = await launchAgentChat(
       {
         agent,
         prompt,
         worktreeSelector,
+        environment,
         model: model || undefined,
         effort: model && effort ? effort : undefined,
         focus: true
       },
       { runner: cliRunner, signal }
     )
+
+    if (
+      !launched.ok &&
+      launched.error &&
+      /selector_not_found/i.test(launched.error) &&
+      context.workspacePath?.trim()
+    ) {
+      const pathSelector = `path:${context.workspacePath.trim()}`
+      if (pathSelector !== worktreeSelector) {
+        orca.log(
+          `tasks.launch: selector_not_found for ${worktreeSelector}, retrying with ${pathSelector}`
+        )
+        launched = await launchAgentChat(
+          {
+            agent,
+            prompt,
+            worktreeSelector: pathSelector,
+            environment,
+            model: model || undefined,
+            effort: model && effort ? effort : undefined,
+            focus: true
+          },
+          { runner: cliRunner, signal }
+        )
+      }
+    }
 
     if (!launched.ok) {
       orca.log(`tasks.launch failed (${agent}): ${launched.error ?? 'unknown error'}`)

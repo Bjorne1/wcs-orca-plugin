@@ -49,6 +49,7 @@ export interface ProjectSummary {
   name: string
   path: string
   kind: 'git' | 'folder'
+  hostId?: string | null
 }
 
 export interface ActiveContext {
@@ -58,6 +59,8 @@ export interface ActiveContext {
   branch: string | null
   projectId: string | null
   projectName: string | null
+  hostId?: string | null
+  workspaceKind?: 'worktree' | 'folder' | null
 }
 
 export interface InstalledAgent {

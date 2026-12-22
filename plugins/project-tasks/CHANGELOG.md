@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.1 (2026-12-22)
+
+### 问题修复
+- **修复 WSL 等非本地工作区下模型列表报错 `selector_not_found`**：自动从工作区 `hostId` 解析并透传 `--environment`（如 `runtime:wsl%3Aubuntu` → `wsl:ubuntu`）给 `orca agent installed / models / launch`，让 WSL 工作区的模型读取与一键启动 Chat 均可正常工作。
+- **增强工作区 Selector 兼容性与兜底重试**：剥离 `runtime:...::` 作用域前缀并优先使用 `path:` 选择器；当带 `--worktree` 读取模型列表遇到 `selector_not_found` 时自动回退重试，跨环境切换工作区时自动刷新对应环境的模型缓存。
+
 ## 0.2.0 (2026-12-21)
 
 ### 新功能与优化

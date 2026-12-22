@@ -1,6 +1,11 @@
 import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
 import * as main from './worker'
-import { resetCliRunnerForTests, setCliRunnerForTests, worktreeSelectorFromContext } from './worker'
+import {
+  environmentFromHostId,
+  resetCliRunnerForTests,
+  setCliRunnerForTests,
+  worktreeSelectorFromContext
+} from './worker'
 
 afterEach(() => {
   resetCliRunnerForTests()
@@ -333,6 +338,176 @@ test('persists and resets composerLaunch and composerHeight in uiPrefs', async (
   })
   assert.equal(reset.composerLaunch, null)
   assert.equal(reset.composerHeight, 140)
+
+  await worker.deactivate()
+})
+
+test('passes --environment for WSL runtime workspaces and strips runtime prefix from selectors', async () => {
+  assert.equal(environmentFromHostId('local'), undefined)
+  assert.equal(environmentFromHostId('ssh:ssh-123'), undefined)
+  assert.equal(environmentFromHostId('runtime:wsl%3Aubuntu'), 'wsl:ubuntu')
+  assert.equal(environmentFromHostId('wsl:ubuntu'), 'wsl:ubuntu')
+
+  assert.equal(
+    worktreeSelectorFromContext({
+      workspaceId: 'runtime:wsl%3Aubuntu::repo-1::/home/wcs/app',
+      workspacePath: null,
+      workspaceName: 'main',
+      branch: 'main',
+      projectId: 'p1',
+      projectName: 'app',
+      hostId: 'runtime:wsl%3Aubuntu'
+    }),
+    'id:repo-1::/home/wcs/app'
+  )
+
+  const calls: string[][] = []
+  setCliRunnerForTests(async (args) => {
+    calls.push([...args])
+    if (args[0] === 'agent' && args[1] === 'installed') {
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: { agents: [{ id: 'claude', name: 'Claude', default: true }] }
+        }),
+        stderr: ''
+      }
+    }
+    if (args[0] === 'agent' && args[1] === 'models') {
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: {
+            agent: 'claude',
+            models: [{ id: 'claude-sonnet', label: 'Claude Sonnet', isDefault: true, efforts: [] }]
+          }
+        }),
+        stderr: ''
+      }
+    }
+    if (args[0] === 'agent' && args[1] === 'launch') {
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: { outcome: { kind: 'chat', sessionId: 'sess-wsl' } }
+        }),
+        stderr: ''
+      }
+    }
+    throw new Error(`Unexpected CLI args: ${args.join(' ')}`)
+  })
+
+  const wslHost = mockHost({
+    results: {
+      'workspace.readContext': {
+        workspaceId: '01b402a5::/home/wcs/app',
+        branch: 'wcs',
+        displayName: 'wcs',
+        terminals: []
+      },
+      'workspace.list': {
+        workspaces: [
+          {
+            id: '01b402a5::/home/wcs/app',
+            kind: 'worktree',
+            name: 'wcs',
+            project: 'app',
+            projectId: 'proj-wsl',
+            path: '/home/wcs/app',
+            branch: 'refs/heads/wcs',
+            hostId: 'runtime:wsl%3Aubuntu'
+          }
+        ],
+        truncated: false
+      },
+      'project.list': {
+        projects: [
+          {
+            id: 'proj-wsl',
+            name: 'app',
+            kind: 'git',
+            hostId: 'runtime:wsl%3Aubuntu',
+            path: '/home/wcs/app'
+          }
+        ],
+        truncated: false
+      }
+    }
+  })
+
+  const worker = await mountWorker(main, { host: wslHost })
+  const catalog = await worker.request('launch.catalog', { agent: 'claude' })
+  assert.equal(catalog.available, true)
+  assert.equal(catalog.modelsError, null)
+  assert.equal(catalog.models[0]?.id, 'claude-sonnet')
+
+  const modelsCall = calls.find((c) => c[0] === 'agent' && c[1] === 'models')
+  assert.ok(modelsCall)
+  assert.equal(modelsCall[modelsCall.indexOf('--environment') + 1], 'wsl:ubuntu')
+  assert.equal(modelsCall[modelsCall.indexOf('--worktree') + 1], 'path:/home/wcs/app')
+
+  const created = await worker.request('tasks.create', {
+    projectId: 'proj-wsl',
+    prompt: '在 WSL 中运行检查'
+  })
+  const launched = await worker.request('tasks.launch', { id: created.task.id })
+  assert.equal(launched.ok, true)
+
+  const launchCall = calls.find((c) => c[0] === 'agent' && c[1] === 'launch')
+  assert.ok(launchCall)
+  assert.equal(launchCall[launchCall.indexOf('--environment') + 1], 'wsl:ubuntu')
+  assert.equal(launchCall[launchCall.indexOf('--worktree') + 1], 'path:/home/wcs/app')
+
+  await worker.deactivate()
+})
+
+test('retries listAgentModels without --worktree when CLI returns selector_not_found', async () => {
+  const modelCalls: string[][] = []
+  setCliRunnerForTests(async (args) => {
+    if (args[0] === 'agent' && args[1] === 'installed') {
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: { agents: [{ id: 'claude', name: 'Claude', default: true }] }
+        }),
+        stderr: ''
+      }
+    }
+    if (args[0] === 'agent' && args[1] === 'models') {
+      modelCalls.push([...args])
+      if (args.includes('--worktree')) {
+        return {
+          stdout: JSON.stringify({
+            ok: false,
+            error: { code: 'selector_not_found', message: 'selector_not_found' }
+          }),
+          stderr: ''
+        }
+      }
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: {
+            agent: 'claude',
+            models: [{ id: 'claude-opus', label: 'Claude Opus', isDefault: true, efforts: [] }]
+          }
+        }),
+        stderr: ''
+      }
+    }
+    throw new Error(`Unexpected CLI args: ${args.join(' ')}`)
+  })
+
+  const host = createMockHost()
+  const worker = await mountWorker(main, { host })
+  const catalog = await worker.request('launch.catalog', { agent: 'claude' })
+
+  assert.equal(catalog.available, true)
+  assert.equal(catalog.modelsError, null)
+  assert.equal(catalog.models[0]?.id, 'claude-opus')
+  assert.equal(modelCalls.length, 2)
+  assert.ok(modelCalls[0]?.includes('--worktree'))
+  assert.ok(!modelCalls[1]?.includes('--worktree'))
 
   await worker.deactivate()
 })

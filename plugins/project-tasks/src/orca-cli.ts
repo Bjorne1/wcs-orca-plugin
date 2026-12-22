@@ -17,6 +17,7 @@ export interface LaunchChatInput {
   agent: string
   prompt: string
   worktreeSelector?: string
+  environment?: string
   model?: string
   effort?: string
   focus?: boolean
@@ -164,12 +165,18 @@ function extractErrorMessage(err: unknown): string {
 
 export async function listInstalledAgents(
   runner: CliRunner = defaultCliRunner,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  options: { environment?: string } = {}
 ): Promise<InstalledAgent[]> {
+  const args = ['agent', 'installed']
+  if (options.environment) {
+    args.push('--environment', options.environment)
+  }
+  args.push('--json')
   let stdout: string
   let stderr: string
   try {
-    ;({ stdout, stderr } = await runner(['agent', 'installed', '--json'], { timeoutMs: 10000, signal }))
+    ;({ stdout, stderr } = await runner(args, { timeoutMs: 10000, signal }))
   } catch (err) {
     throw new Error(extractErrorMessage(err))
   }
@@ -192,10 +199,13 @@ export async function listInstalledAgents(
 
 export async function listAgentModels(
   agent: string,
-  options: { worktreeSelector?: string; runner?: CliRunner; signal?: AbortSignal } = {}
+  options: { worktreeSelector?: string; environment?: string; runner?: CliRunner; signal?: AbortSignal } = {}
 ): Promise<ModelOption[]> {
   const runner = options.runner ?? defaultCliRunner
   const args = ['agent', 'models', '--agent', agent]
+  if (options.environment) {
+    args.push('--environment', options.environment)
+  }
   if (options.worktreeSelector) {
     args.push('--worktree', options.worktreeSelector)
   }
@@ -291,6 +301,9 @@ export async function launchAgentChat(
 ): Promise<LaunchChatResult> {
   const runner = options.runner ?? defaultCliRunner
   const args = ['agent', 'launch', '--agent', input.agent, '--surface', 'chat']
+  if (input.environment) {
+    args.push('--environment', input.environment)
+  }
   if (input.worktreeSelector) {
     args.push('--worktree', input.worktreeSelector)
   }
