@@ -1,0 +1,162 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="440" viewBox="0 0 960 440" role="img" aria-label="Project Tasks 启动配置层级与三态流转架构图">
+  <defs>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0 1 L10 5 L0 9 z" fill="#3b82f6"/>
+    </marker>
+    <marker id="arrow-slate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0 1 L10 5 L0 9 z" fill="#64748b"/>
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0 1 L10 5 L0 9 z" fill="#22c55e"/>
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0 1 L10 5 L0 9 z" fill="#f59e0b"/>
+    </marker>
+  </defs>
+
+  <style>
+    .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  </style>
+
+  <!-- Canvas -->
+  <rect width="960" height="440" rx="16" fill="#0f172a"/>
+
+  <!-- ==================== SECTION 1: LAUNCH CONFIG & ENV ROUTING ==================== -->
+  <g class="sans">
+    <text x="32" y="34" font-size="13.5" font-weight="700" fill="#f1f5f9">一、三层启动配置与跨环境（本机 / WSL）一键启动链路</text>
+    <text x="394" y="34" font-size="11.5" fill="#94a3b8">临时切换不污染全局默认 · 跨 Agent 不串用模型/思考参数</text>
+
+    <!-- Node 1: Global Defaults -->
+    <g transform="translate(32, 52)">
+      <rect width="206" height="122" rx="10" fill="#1e293b" stroke="#475569" stroke-width="1.2"/>
+      <rect x="14" y="14" width="68" height="20" rx="10" fill="#334155"/>
+      <text x="24" y="28" font-size="10.5" font-weight="600" fill="#cbd5e1">全局基线</text>
+      <text x="14" y="54" font-size="13" font-weight="700" fill="#f8fafc">右上角默认配置</text>
+      <text x="14" y="75" font-size="11.5" fill="#94a3b8">Agent / 模型 / 思考强度</text>
+      <text x="14" y="94" font-size="11" fill="#94a3b8">未显式指定配置的历史任务</text>
+      <text x="14" y="109" font-size="11" fill="#94a3b8">与「重置」操作的回退基准</text>
+    </g>
+
+    <!-- Arrow 1 -> 2 -->
+    <line x1="238" y1="100" x2="274" y2="100" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow-slate)"/>
+    <text x="243" y="92" font-size="10" fill="#94a3b8">默认</text>
+    <!-- Return Arrow 2 -> 1 (Reset) -->
+    <line x1="274" y1="126" x2="238" y2="126" stroke="#f59e0b" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#arrow-amber)"/>
+    <text x="242" y="142" font-size="10" fill="#fbbf24">↺ 重置</text>
+
+    <!-- Node 2: Composer Temp Config -->
+    <g transform="translate(278, 52)">
+      <rect width="212" height="122" rx="10" fill="#172554" stroke="#3b82f6" stroke-width="1.3"/>
+      <rect x="14" y="14" width="84" height="20" rx="10" fill="#1d4ed8" fill-opacity="0.45"/>
+      <text x="24" y="28" font-size="10.5" font-weight="600" fill="#93c5fd">记住上次选择</text>
+      <text x="14" y="54" font-size="13" font-weight="700" fill="#f8fafc">输入框临时配置栏</text>
+      <text x="14" y="75" font-size="11.5" fill="#bfdbfe">位于「加入待办」上方</text>
+      <text x="14" y="94" font-size="11" fill="#93c5fd">仅作用于本次及后续新待办，</text>
+      <text x="14" y="109" font-size="11" fill="#93c5fd">不修改右上角全局默认设置</text>
+    </g>
+
+    <!-- Arrow 2 -> 3 -->
+    <line x1="490" y1="113" x2="526" y2="113" stroke="#3b82f6" stroke-width="1.6" marker-end="url(#arrow-blue)"/>
+    <text x="496" y="104" font-size="10" fill="#93c5fd">固化</text>
+
+    <!-- Node 3: Per-task Config -->
+    <g transform="translate(530, 52)">
+      <rect width="194" height="122" rx="10" fill="#1e293b" stroke="#60a5fa" stroke-width="1.2"/>
+      <rect x="14" y="14" width="76" height="20" rx="10" fill="#0ea5e9" fill-opacity="0.22"/>
+      <text x="24" y="28" font-size="10.5" font-weight="600" fill="#38bdf8">任务级独立</text>
+      <text x="14" y="54" font-size="13" font-weight="700" fill="#f8fafc">单任务配置标签</text>
+      <text x="14" y="75" font-size="11.5" fill="#cbd5e1">卡片直观展示三项配置</text>
+      <text x="14" y="94" font-size="11" fill="#94a3b8">点击标签行内随时调整，</text>
+      <text x="14" y="109" font-size="11" fill="#94a3b8">或一键恢复为全局默认</text>
+    </g>
+
+    <!-- Arrow 3 -> 4 -->
+    <line x1="724" y1="113" x2="758" y2="113" stroke="#22c55e" stroke-width="1.6" marker-end="url(#arrow-green)"/>
+    <text x="729" y="104" font-size="10" fill="#86efac">启动</text>
+
+    <!-- Node 4: Orca CLI Launch -->
+    <g transform="translate(762, 52)">
+      <rect width="166" height="122" rx="10" fill="#052e16" stroke="#22c55e" stroke-width="1.3"/>
+      <rect x="12" y="14" width="88" height="20" rx="10" fill="#15803d" fill-opacity="0.5"/>
+      <text x="21" y="28" font-size="10.5" font-weight="600" fill="#86efac">本机 &amp; WSL 兼容</text>
+      <text x="12" y="54" font-size="13" font-weight="700" fill="#f0fdf4">Orca Agent Chat</text>
+      <text x="12" y="75" font-size="10.5" fill="#bbf7d0" class="mono">--surface chat</text>
+      <text x="12" y="92" font-size="10.5" fill="#bbf7d0" class="mono">--environment ...</text>
+      <text x="12" y="109" font-size="10.5" fill="#bbf7d0" class="mono">--worktree path:...</text>
+    </g>
+  </g>
+
+  <!-- Divider -->
+  <line x1="32" y1="202" x2="928" y2="202" stroke="#1e293b" stroke-width="1.5"/>
+
+  <!-- ==================== SECTION 2: THREE-STATE LIFECYCLE ==================== -->
+  <g class="sans">
+    <text x="32" y="232" font-size="13.5" font-weight="700" fill="#f1f5f9">二、三态纵向看板与双向状态流转</text>
+    <text x="256" y="232" font-size="11.5" fill="#94a3b8">支持按钮操作、快捷复选框与跨状态自由拖拽</text>
+
+    <!-- State 1: Todo -->
+    <g transform="translate(32, 254)">
+      <rect width="260" height="154" rx="12" fill="#1e293b" stroke="#64748b" stroke-width="1.2"/>
+      <circle cx="22" cy="26" r="5" fill="#94a3b8"/>
+      <text x="35" y="31" font-size="14" font-weight="700" fill="#f8fafc">待办 (Todo)</text>
+      <rect x="194" y="15" width="52" height="20" rx="10" fill="#f59e0b" fill-opacity="0.2"/>
+      <text x="204" y="29" font-size="10.5" font-weight="600" fill="#fbbf24">支持置顶</text>
+
+      <text x="18" y="60" font-size="11.5" fill="#cbd5e1">• 顶部 4 行可拉伸输入框快捷录入</text>
+      <text x="18" y="81" font-size="11.5" fill="#cbd5e1">• 置顶任务常驻前列，支持拖拽排序</text>
+      <text x="18" y="102" font-size="11.5" fill="#cbd5e1">• 「启动」新开 Chat 并自动进入进行中</text>
+      <text x="18" y="123" font-size="11.5" fill="#cbd5e1">• 「→」仅移入进行中 / 「复制」手动粘贴</text>
+      <text x="18" y="142" font-size="11" fill="#94a3b8">双击卡片或点 ✎ 可编辑全文与启动配置</text>
+    </g>
+
+    <!-- Arrows: Todo <-> Doing -->
+    <g>
+      <line x1="292" y1="308" x2="346" y2="308" stroke="#3b82f6" stroke-width="1.8" marker-end="url(#arrow-blue)"/>
+      <text x="296" y="298" font-size="10.5" font-weight="600" fill="#60a5fa">启动 / →</text>
+
+      <line x1="346" y1="348" x2="292" y2="348" stroke="#64748b" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arrow-slate)"/>
+      <text x="298" y="366" font-size="10.5" fill="#94a3b8">退回待办</text>
+    </g>
+
+    <!-- State 2: Doing -->
+    <g transform="translate(350, 254)">
+      <rect width="260" height="154" rx="12" fill="#172554" stroke="#60a5fa" stroke-width="1.4"/>
+      <rect x="0" y="0" width="5" height="154" rx="2.5" fill="#60a5fa"/>
+      <circle cx="24" cy="26" r="5" fill="#60a5fa"/>
+      <text x="37" y="31" font-size="14" font-weight="700" fill="#f8fafc">进行中 (Doing)</text>
+      <rect x="192" y="15" width="54" height="20" rx="10" fill="#60a5fa" fill-opacity="0.22"/>
+      <text x="202" y="29" font-size="10.5" font-weight="600" fill="#93c5fd">强调高亮</text>
+
+      <text x="20" y="60" font-size="11.5" fill="#dbeafe">• 左侧蓝色边框高亮当前推进任务</text>
+      <text x="20" y="81" font-size="11.5" fill="#dbeafe">• 展示本次实际启动的 Agent / 模型信息</text>
+      <text x="20" y="102" font-size="11.5" fill="#dbeafe">• 左侧复选框或「✓ 完成」一键归档</text>
+      <text x="20" y="123" font-size="11.5" fill="#dbeafe">• 支持「←」退回待办或直接拖回任意位置</text>
+      <text x="20" y="142" font-size="11" fill="#93c5fd">手动移入的任务同样支持推进到已完成</text>
+    </g>
+
+    <!-- Arrows: Doing <-> Done -->
+    <g>
+      <line x1="610" y1="308" x2="664" y2="308" stroke="#22c55e" stroke-width="1.8" marker-end="url(#arrow-green)"/>
+      <text x="615" y="298" font-size="10.5" font-weight="600" fill="#4ade80">完成 / ✓</text>
+
+      <line x1="664" y1="348" x2="610" y2="348" stroke="#64748b" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arrow-slate)"/>
+      <text x="612" y="366" font-size="10.5" fill="#94a3b8">退回进行中</text>
+    </g>
+
+    <!-- State 3: Done -->
+    <g transform="translate(668, 254)">
+      <rect width="260" height="154" rx="12" fill="#14261d" stroke="#22c55e" stroke-opacity="0.55" stroke-width="1.2"/>
+      <circle cx="22" cy="26" r="5" fill="#22c55e"/>
+      <text x="35" y="31" font-size="14" font-weight="700" fill="#f0fdf4">已完成 (Done)</text>
+      <rect x="194" y="15" width="52" height="20" rx="10" fill="#22c55e" fill-opacity="0.2"/>
+      <text x="204" y="29" font-size="10.5" font-weight="600" fill="#86efac">默认折叠</text>
+
+      <text x="18" y="60" font-size="11.5" fill="#dcfce7">• 淡化删除线展示，保持看板清爽</text>
+      <text x="18" y="81" font-size="11.5" fill="#dcfce7">• 左侧勾选框或「← 退回进行中」可复开</text>
+      <text x="18" y="102" font-size="11.5" fill="#dcfce7">• 保留提示词复制与记录回看能力</text>
+      <text x="18" y="123" font-size="11.5" fill="#dcfce7">• 支持按当前项目 / 全部项目二次确认清空</text>
+      <text x="18" y="142" font-size="11" fill="#86efac">各状态折叠偏好自动持久化</text>
+    </g>
+  </g>
+</svg>

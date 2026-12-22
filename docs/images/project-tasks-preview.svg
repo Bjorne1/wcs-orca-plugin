@@ -1,0 +1,346 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="720" viewBox="0 0 960 720" role="img" aria-label="Project Tasks 深色与浅色主题界面预览">
+  <defs>
+    <linearGradient id="bg-grad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="50%" stop-color="#172033"/>
+      <stop offset="100%" stop-color="#1e293b"/>
+    </linearGradient>
+    <filter id="card-shadow" x="-6%" y="-4%" width="112%" height="110%">
+      <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#020617" flood-opacity="0.38"/>
+    </filter>
+    <clipPath id="dark-panel-clip">
+      <rect x="44" y="64" width="416" height="614" rx="14"/>
+    </clipPath>
+    <clipPath id="light-panel-clip">
+      <rect x="500" y="64" width="416" height="614" rx="14"/>
+    </clipPath>
+  </defs>
+
+  <style>
+    .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  </style>
+
+  <!-- Canvas Backdrop -->
+  <rect width="960" height="720" rx="16" fill="url(#bg-grad)"/>
+
+  <!-- Subtle Dot Grid -->
+  <g fill="#94a3b8" opacity="0.12">
+    <circle cx="28" cy="28" r="1.2"/><circle cx="60" cy="28" r="1.2"/><circle cx="92" cy="28" r="1.2"/>
+    <circle cx="868" cy="28" r="1.2"/><circle cx="900" cy="28" r="1.2"/><circle cx="932" cy="28" r="1.2"/>
+    <circle cx="28" cy="696" r="1.2"/><circle cx="60" cy="696" r="1.2"/><circle cx="900" cy="696" r="1.2"/><circle cx="932" cy="696" r="1.2"/>
+  </g>
+
+  <!-- Top Caption Labels -->
+  <g class="sans">
+    <rect x="44" y="24" width="128" height="24" rx="12" fill="#1e293b" stroke="#334155"/>
+    <circle cx="60" cy="36" r="4" fill="#60a5fa"/>
+    <text x="72" y="40" font-size="11.5" font-weight="600" fill="#e2e8f0">Dark 深色主题</text>
+    <text x="186" y="40" font-size="11.5" fill="#94a3b8">原生适配 Orca 暗色侧边栏</text>
+
+    <rect x="500" y="24" width="128" height="24" rx="12" fill="#f8fafc" stroke="#cbd5e1"/>
+    <circle cx="516" cy="36" r="4" fill="#2563eb"/>
+    <text x="528" y="40" font-size="11.5" font-weight="600" fill="#0f172a">Light 浅色主题</text>
+    <text x="642" y="40" font-size="11.5" fill="#94a3b8">行内修改单任务启动配置</text>
+  </g>
+
+  <!-- ==================== LEFT: DARK THEME PANEL ==================== -->
+  <g filter="url(#card-shadow)">
+    <rect x="44" y="64" width="416" height="614" rx="14" fill="#141416" stroke="#2c2c32" stroke-width="1.2"/>
+  </g>
+
+  <g clip-path="url(#dark-panel-clip)" class="sans">
+    <!-- Topbar Background -->
+    <rect x="44" y="64" width="416" height="232" fill="#141416"/>
+    <line x1="44" y1="296" x2="460" y2="296" stroke="#27272c"/>
+
+    <!-- Topbar Row -->
+    <g transform="translate(56, 76)">
+      <!-- Project Select -->
+      <rect x="0" y="0" width="156" height="28" rx="6" fill="#1e1e22" stroke="#32323a"/>
+      <text x="10" y="18" font-size="12" fill="#e4e4e7">my-webapp (当前)</text>
+      <path d="M140 12 l4 4 l4 -4" fill="none" stroke="#8a8f98" stroke-width="1.6" stroke-linecap="round"/>
+
+      <!-- Filter Select -->
+      <rect x="164" y="0" width="84" height="28" rx="6" fill="#1e1e22" stroke="#32323a"/>
+      <text x="174" y="18" font-size="12" fill="#e4e4e7">全部 (4)</text>
+      <path d="M232 12 l4 4 l4 -4" fill="none" stroke="#8a8f98" stroke-width="1.6" stroke-linecap="round"/>
+
+      <!-- Launch Settings Pill -->
+      <rect x="272" y="0" width="120" height="28" rx="6" fill="#1e1e22" stroke="#32323a"/>
+      <g stroke="#a1a1aa" stroke-width="1.5" stroke-linecap="round" transform="translate(281, 8)">
+        <line x1="2" y1="11" x2="2" y2="7"/><line x1="2" y1="4" x2="2" y2="1"/>
+        <line x1="6" y1="11" x2="6" y2="5"/><line x1="6" y1="2" x2="6" y2="1"/>
+        <line x1="10" y1="11" x2="10" y2="8"/><line x1="10" y1="5" x2="10" y2="1"/>
+      </g>
+      <text x="298" y="18" font-size="11.5" fill="#d4d4d8">Claude · high</text>
+    </g>
+
+    <!-- Composer Box -->
+    <g transform="translate(56, 114)">
+      <rect x="0" y="0" width="392" height="170" rx="8" fill="#1b1b1f" stroke="#3b82f6" stroke-width="1.2"/>
+      <!-- Optional Title -->
+      <text x="10" y="20" font-size="12" font-weight="600" fill="#e4e4e7">优化 OAuth 回调与重试逻辑</text>
+      <line x1="10" y1="28" x2="382" y2="28" stroke="#2a2a31"/>
+      <!-- Prompt Multiline (Tall 4-row height) -->
+      <text x="10" y="46" font-size="12" fill="#d4d4d8">检查 auth/oauth.ts 中的 token 刷新竞态问题，</text>
+      <text x="10" y="64" font-size="12" fill="#d4d4d8">补充并发请求时的单飞锁与指数退避重试，</text>
+      <text x="10" y="82" font-size="12" fill="#d4d4d8">并覆盖超时与 401 失效场景的单元测试。</text>
+
+      <!-- Resize Handle -->
+      <rect x="178" y="100" width="36" height="2.5" rx="1.5" fill="#4b5563"/>
+
+      <!-- Composer Launch Config Bar -->
+      <line x1="10" y1="109" x2="382" y2="109" stroke="#2a2a31"/>
+      <g transform="translate(10, 115)">
+        <!-- Agent -->
+        <rect x="0" y="0" width="76" height="22" rx="5" fill="#232329" stroke="#34343d"/>
+        <text x="8" y="15" font-size="11" fill="#e4e4e7">Codex</text>
+        <path d="M62 9 l3.5 3.5 l3.5 -3.5" fill="none" stroke="#8a8f98" stroke-width="1.4" stroke-linecap="round"/>
+
+        <!-- Model -->
+        <rect x="81" y="0" width="144" height="22" rx="5" fill="#232329" stroke="#34343d"/>
+        <text x="89" y="15" font-size="11" fill="#e4e4e7">gpt-5.3-codex</text>
+        <path d="M211 9 l3.5 3.5 l3.5 -3.5" fill="none" stroke="#8a8f98" stroke-width="1.4" stroke-linecap="round"/>
+
+        <!-- Effort -->
+        <rect x="230" y="0" width="78" height="22" rx="5" fill="#232329" stroke="#34343d"/>
+        <text x="238" y="15" font-size="11" fill="#e4e4e7">Medium</text>
+        <path d="M294 9 l3.5 3.5 l3.5 -3.5" fill="none" stroke="#8a8f98" stroke-width="1.4" stroke-linecap="round"/>
+
+        <!-- Reset Button (Highlighted because modified) -->
+        <rect x="313" y="0" width="59" height="22" rx="5" fill="#1e3a5f" stroke="#3b82f6" stroke-opacity="0.55"/>
+        <text x="325" y="15" font-size="11" font-weight="500" fill="#60a5fa">↺ 重置</text>
+      </g>
+
+      <!-- Composer Foot -->
+      <text x="10" y="157" font-size="11" fill="#8a8f98">归属项目：my-webapp</text>
+      <rect x="314" y="142" width="68" height="23" rx="6" fill="#3b82f6"/>
+      <text x="326" y="157.5" font-size="11.5" font-weight="600" fill="#ffffff">加入待办</text>
+    </g>
+
+    <!-- Board Area -->
+    <!-- Section: Todo -->
+    <g transform="translate(56, 308)">
+      <path d="M2 5 l4 4 l4 -4" fill="none" stroke="#8a8f98" stroke-width="1.6" stroke-linecap="round"/>
+      <circle cx="19" cy="7" r="3.5" fill="#8a8f98"/>
+      <text x="29" y="11" font-size="12" font-weight="600" fill="#e4e4e7">待办</text>
+      <rect x="59" y="-1" width="20" height="16" rx="8" fill="#25252b"/>
+      <text x="66" y="11" font-size="10.5" fill="#a1a1aa">2</text>
+
+      <!-- Card 1: Pinned Todo with Custom Launch Config -->
+      <g transform="translate(0, 22)">
+        <rect x="0" y="0" width="392" height="106" rx="8" fill="#211d17" stroke="#f59e0b" stroke-opacity="0.45"/>
+        <text x="12" y="21" font-size="12.5" font-weight="600" fill="#f4f4f5">排查 WSL 下构建脚本路径兼容问题</text>
+        <text x="12" y="39" font-size="11.5" fill="#a1a1aa">检查 scripts/build.mjs 在 Linux 与 Windows 路径分隔符差异…</text>
+
+        <!-- Meta Pills -->
+        <rect x="12" y="48" width="34" height="18" rx="9" fill="#f59e0b" fill-opacity="0.18"/>
+        <text x="19" y="61" font-size="10.5" font-weight="500" fill="#f59e0b">置顶</text>
+
+        <rect x="52" y="48" width="218" height="18" rx="9" fill="#60a5fa" fill-opacity="0.15" stroke="#60a5fa" stroke-opacity="0.38"/>
+        <text x="61" y="61" font-size="10.5" fill="#93c5fd">⚙ Codex · gpt-5.3-codex · High</text>
+
+        <!-- Card Actions -->
+        <rect x="12" y="75" width="54" height="22" rx="5" fill="#60a5fa" fill-opacity="0.16" stroke="#60a5fa" stroke-opacity="0.5"/>
+        <text x="22" y="90" font-size="11" font-weight="600" fill="#60a5fa">▶ 启动</text>
+
+        <rect x="72" y="75" width="48" height="22" rx="5" fill="transparent" stroke="#32323a"/>
+        <text x="84" y="90" font-size="11" fill="#d4d4d8">复制</text>
+
+        <rect x="126" y="75" width="24" height="22" rx="5" fill="transparent"/>
+        <text x="132" y="90" font-size="12" fill="#8a8f98">→</text>
+
+        <!-- Right icons -->
+        <text x="314" y="90" font-size="11.5" fill="#f59e0b">📌</text>
+        <text x="340" y="90" font-size="11.5" fill="#8a8f98">✎</text>
+        <text x="366" y="90" font-size="11.5" fill="#8a8f98">🗑</text>
+      </g>
+
+      <!-- Card 2: Normal Todo with Default Launch Config -->
+      <g transform="translate(0, 136)">
+        <rect x="0" y="0" width="392" height="86" rx="8" fill="#1b1b1f" stroke="#2c2c34"/>
+        <text x="12" y="20" font-size="12.5" font-weight="600" fill="#f4f4f5">整理 API 错误码文档并补充前端映射</text>
+
+        <!-- Meta Pill (Default) -->
+        <rect x="12" y="29" width="210" height="18" rx="9" fill="#27272f"/>
+        <text x="21" y="42" font-size="10.5" fill="#a1a1aa">⚙ Claude · Claude Sonnet · High</text>
+
+        <!-- Card Actions -->
+        <rect x="12" y="55" width="54" height="22" rx="5" fill="#60a5fa" fill-opacity="0.16" stroke="#60a5fa" stroke-opacity="0.5"/>
+        <text x="22" y="70" font-size="11" font-weight="600" fill="#60a5fa">▶ 启动</text>
+        <rect x="72" y="55" width="48" height="22" rx="5" fill="transparent" stroke="#32323a"/>
+        <text x="84" y="70" font-size="11" fill="#d4d4d8">复制</text>
+        <text x="132" y="70" font-size="12" fill="#8a8f98">→</text>
+      </g>
+    </g>
+
+    <!-- Section: Doing -->
+    <g transform="translate(56, 542)">
+      <path d="M2 5 l4 4 l4 -4" fill="none" stroke="#8a8f98" stroke-width="1.6" stroke-linecap="round"/>
+      <circle cx="19" cy="7" r="3.5" fill="#60a5fa"/>
+      <text x="29" y="11" font-size="12" font-weight="600" fill="#e4e4e7">进行中</text>
+      <rect x="71" y="-1" width="20" height="16" rx="8" fill="#60a5fa" fill-opacity="0.18"/>
+      <text x="78" y="11" font-size="10.5" font-weight="600" fill="#60a5fa">1</text>
+
+      <!-- Highlighted Doing Card -->
+      <g transform="translate(0, 22)">
+        <rect x="0" y="0" width="392" height="84" rx="8" fill="#182233" stroke="#60a5fa" stroke-opacity="0.5"/>
+        <rect x="0" y="0" width="3.5" height="84" rx="2" fill="#60a5fa"/>
+        <!-- Quick Check Box -->
+        <rect x="12" y="13" width="16" height="16" rx="4" fill="#60a5fa" fill-opacity="0.14" stroke="#60a5fa" stroke-width="1.5"/>
+        <text x="36" y="25" font-size="12.5" font-weight="600" fill="#f4f4f5">重构数据导出异步任务队列</text>
+
+        <rect x="36" y="32" width="196" height="17" rx="8.5" fill="#60a5fa" fill-opacity="0.16"/>
+        <text x="44" y="44" font-size="10.5" fill="#93c5fd">Claude · Claude Opus · High</text>
+
+        <!-- Doing Actions: Complete + Copy + Back to Todo -->
+        <rect x="12" y="55" width="54" height="22" rx="5" fill="#22c55e" fill-opacity="0.14" stroke="#22c55e" stroke-opacity="0.55"/>
+        <text x="21" y="70" font-size="11" font-weight="600" fill="#4ade80">✓ 完成</text>
+
+        <rect x="72" y="55" width="48" height="22" rx="5" fill="transparent" stroke="#334155"/>
+        <text x="84" y="70" font-size="11" fill="#d4d4d8">复制</text>
+
+        <text x="132" y="70" font-size="12" fill="#8a8f98">←</text>
+      </g>
+    </g>
+
+    <!-- Section: Done (Collapsed) -->
+    <g transform="translate(56, 654)">
+      <path d="M4 2 l4 4 l-4 4" fill="none" stroke="#8a8f98" stroke-width="1.6" stroke-linecap="round"/>
+      <circle cx="19" cy="6" r="3.5" fill="#22c55e"/>
+      <text x="29" y="10" font-size="12" font-weight="600" fill="#e4e4e7">已完成</text>
+      <rect x="71" y="-2" width="20" height="16" rx="8" fill="#25252b"/>
+      <text x="78" y="10" font-size="10.5" fill="#a1a1aa">1</text>
+      <text x="366" y="10" font-size="11" fill="#8a8f98">清空</text>
+    </g>
+  </g>
+
+  <!-- ==================== RIGHT: LIGHT THEME PANEL ==================== -->
+  <g filter="url(#card-shadow)">
+    <rect x="500" y="64" width="416" height="614" rx="14" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.2"/>
+  </g>
+
+  <g clip-path="url(#light-panel-clip)" class="sans">
+    <!-- Topbar -->
+    <rect x="500" y="64" width="416" height="172" fill="#ffffff"/>
+    <line x1="500" y1="236" x2="916" y2="236" stroke="#e2e8f0"/>
+
+    <g transform="translate(512, 76)">
+      <rect x="0" y="0" width="156" height="28" rx="6" fill="#f8fafc" stroke="#cbd5e1"/>
+      <text x="10" y="18" font-size="12" fill="#0f172a">my-webapp (当前)</text>
+      <path d="M140 12 l4 4 l4 -4" fill="none" stroke="#64748b" stroke-width="1.6" stroke-linecap="round"/>
+
+      <rect x="164" y="0" width="84" height="28" rx="6" fill="#f8fafc" stroke="#cbd5e1"/>
+      <text x="174" y="18" font-size="12" fill="#0f172a">全部 (3)</text>
+      <path d="M232 12 l4 4 l4 -4" fill="none" stroke="#64748b" stroke-width="1.6" stroke-linecap="round"/>
+
+      <rect x="272" y="0" width="120" height="28" rx="6" fill="#eff6ff" stroke="#93c5fd"/>
+      <text x="288" y="18" font-size="11.5" font-weight="500" fill="#1d4ed8">⚙ Claude · high</text>
+    </g>
+
+    <!-- Compact Composer (Idle State) -->
+    <g transform="translate(512, 114)">
+      <rect x="0" y="0" width="392" height="112" rx="8" fill="#f8fafc" stroke="#cbd5e1"/>
+      <text x="10" y="22" font-size="12" fill="#94a3b8">写一条待办任务提示词… (Ctrl+Enter 加入待办)</text>
+      <rect x="178" y="45" width="36" height="2.5" rx="1.5" fill="#cbd5e1"/>
+      <line x1="10" y1="53" x2="382" y2="53" stroke="#e2e8f0"/>
+
+      <g transform="translate(10, 59)">
+        <rect x="0" y="0" width="88" height="22" rx="5" fill="#ffffff" stroke="#cbd5e1"/>
+        <text x="8" y="15" font-size="11" fill="#334155">Claude (默认)</text>
+        <rect x="93" y="0" width="138" height="22" rx="5" fill="#ffffff" stroke="#cbd5e1"/>
+        <text x="101" y="15" font-size="11" fill="#334155">Sonnet (默认)</text>
+        <rect x="236" y="0" width="76" height="22" rx="5" fill="#ffffff" stroke="#cbd5e1"/>
+        <text x="244" y="15" font-size="11" fill="#334155">High (默认)</text>
+        <rect x="317" y="0" width="55" height="22" rx="5" fill="#f1f5f9" stroke="#e2e8f0"/>
+        <text x="328" y="15" font-size="11" fill="#94a3b8">↺ 重置</text>
+      </g>
+
+      <text x="10" y="101" font-size="11" fill="#64748b">归属项目：my-webapp</text>
+      <rect x="314" y="86" width="68" height="21" rx="6" fill="#93c5fd"/>
+      <text x="326" y="100.5" font-size="11.5" font-weight="600" fill="#ffffff">加入待办</text>
+    </g>
+
+    <!-- Board: Todo with Inline Launch Config Editor Expanded -->
+    <g transform="translate(512, 248)">
+      <path d="M2 5 l4 4 l4 -4" fill="none" stroke="#64748b" stroke-width="1.6" stroke-linecap="round"/>
+      <circle cx="19" cy="7" r="3.5" fill="#94a3b8"/>
+      <text x="29" y="11" font-size="12" font-weight="600" fill="#0f172a">待办</text>
+      <rect x="59" y="-1" width="20" height="16" rx="8" fill="#f1f5f9"/>
+      <text x="66" y="11" font-size="10.5" fill="#64748b">1</text>
+
+      <!-- Todo Card with Expanded Per-Task Config Drawer -->
+      <g transform="translate(0, 22)">
+        <rect x="0" y="0" width="392" height="236" rx="8" fill="#ffffff" stroke="#cbd5e1"/>
+        <text x="12" y="22" font-size="12.5" font-weight="600" fill="#0f172a">为订单结算模块补充边界单测</text>
+        <text x="12" y="40" font-size="11.5" fill="#64748b">覆盖满减券叠加、部分退款和精度四舍五入校验…</text>
+
+        <!-- Active Open Pill -->
+        <rect x="12" y="50" width="218" height="19" rx="9.5" fill="#dbeafe" stroke="#3b82f6"/>
+        <text x="21" y="63" font-size="10.5" font-weight="500" fill="#1d4ed8">⚙ Codex · gpt-5.3-codex · High</text>
+
+        <!-- Inline Launch Config Editor Box -->
+        <g transform="translate(12, 78)">
+          <rect x="0" y="0" width="368" height="114" rx="7" fill="#f8fafc" stroke="#cbd5e1"/>
+          <text x="10" y="19" font-size="11" font-weight="600" fill="#475569">修改此任务的启动配置</text>
+          <text x="278" y="19" font-size="11" fill="#2563eb">恢复默认</text>
+          <text x="334" y="19" font-size="11" fill="#64748b">收起</text>
+
+          <!-- Agent Row -->
+          <text x="10" y="44" font-size="11.5" fill="#64748b">Agent</text>
+          <rect x="56" y="28" width="302" height="23" rx="5" fill="#ffffff" stroke="#cbd5e1"/>
+          <text x="66" y="43" font-size="11.5" fill="#0f172a">Codex</text>
+          <path d="M342 38 l3.5 3.5 l3.5 -3.5" fill="none" stroke="#64748b" stroke-width="1.4" stroke-linecap="round"/>
+
+          <!-- Model Row -->
+          <text x="10" y="73" font-size="11.5" fill="#64748b">模型</text>
+          <rect x="56" y="57" width="302" height="23" rx="5" fill="#ffffff" stroke="#cbd5e1"/>
+          <text x="66" y="72" font-size="11.5" fill="#0f172a">gpt-5.3-codex</text>
+          <path d="M342 67 l3.5 3.5 l3.5 -3.5" fill="none" stroke="#64748b" stroke-width="1.4" stroke-linecap="round"/>
+
+          <!-- Effort Row -->
+          <text x="10" y="102" font-size="11.5" fill="#64748b">思考</text>
+          <rect x="56" y="86" width="302" height="23" rx="5" fill="#ffffff" stroke="#cbd5e1"/>
+          <text x="66" y="101" font-size="11.5" fill="#0f172a">High</text>
+          <path d="M342 96 l3.5 3.5 l3.5 -3.5" fill="none" stroke="#64748b" stroke-width="1.4" stroke-linecap="round"/>
+        </g>
+
+        <!-- Actions -->
+        <rect x="12" y="203" width="54" height="22" rx="5" fill="#dbeafe" stroke="#2563eb"/>
+        <text x="22" y="218" font-size="11" font-weight="600" fill="#2563eb">▶ 启动</text>
+        <rect x="72" y="203" width="48" height="22" rx="5" fill="#ffffff" stroke="#cbd5e1"/>
+        <text x="84" y="218" font-size="11" fill="#334155">复制</text>
+      </g>
+    </g>
+
+    <!-- Board: Done (Expanded showing Reopen to Doing) -->
+    <g transform="translate(512, 520)">
+      <path d="M2 5 l4 4 l4 -4" fill="none" stroke="#64748b" stroke-width="1.6" stroke-linecap="round"/>
+      <circle cx="19" cy="7" r="3.5" fill="#22c55e"/>
+      <text x="29" y="11" font-size="12" font-weight="600" fill="#0f172a">已完成</text>
+      <rect x="71" y="-1" width="20" height="16" rx="8" fill="#f1f5f9"/>
+      <text x="78" y="11" font-size="10.5" fill="#64748b">2</text>
+      <text x="366" y="11" font-size="11" fill="#64748b">清空</text>
+
+      <!-- Done Card -->
+      <g transform="translate(0, 22)">
+        <rect x="0" y="0" width="392" height="92" rx="8" fill="#f8fafc" stroke="#e2e8f0"/>
+        <!-- Checked Green Box -->
+        <rect x="12" y="13" width="16" height="16" rx="4" fill="#22c55e"/>
+        <path d="M16 21 l3 3 l5 -6" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+        <text x="36" y="25" font-size="12.5" fill="#64748b" text-decoration="line-through">升级 TypeScript 配置与插件单测</text>
+
+        <rect x="36" y="34" width="194" height="17" rx="8.5" fill="#e0f2fe"/>
+        <text x="44" y="46" font-size="10.5" fill="#0369a1">Claude · Claude Sonnet · Medium</text>
+
+        <!-- Done Actions: Reopen to Doing + Copy -->
+        <rect x="12" y="61" width="84" height="22" rx="5" fill="#ffffff" stroke="#cbd5e1"/>
+        <text x="20" y="76" font-size="11" fill="#334155">← 退回进行中</text>
+
+        <rect x="102" y="61" width="48" height="22" rx="5" fill="#ffffff" stroke="#cbd5e1"/>
+        <text x="114" y="76" font-size="11" fill="#334155">复制</text>
+      </g>
+    </g>
+  </g>
+</svg>
