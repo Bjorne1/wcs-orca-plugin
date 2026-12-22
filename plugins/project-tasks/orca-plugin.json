@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "project-tasks",
   "name": "Project Tasks",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "轻量项目任务看板：按项目沉淀待办提示词，支持置顶、按任务独立配置或临时切换 Agent/模型/思考强度一键启动当前工作区 Chat，支持输入框高度拉伸记忆与三态双向流转。",
   "author": {
     "name": "Bjorne1",

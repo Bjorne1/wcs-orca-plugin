@@ -511,3 +511,254 @@ test('retries listAgentModels without --worktree when CLI returns selector_not_f
 
   await worker.deactivate()
 })
+
+test('probes external WSL environment when host workspace.list omits WSL workspaces', async () => {
+  const calls: string[][] = []
+  setCliRunnerForTests(async (args) => {
+    calls.push([...args])
+    if (args[0] === 'host' && args[1] === 'list') {
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: {
+            hosts: [
+              { kind: 'local', id: 'local', name: 'this machine' },
+              { kind: 'ssh', id: 'ssh-1', name: 'vps' },
+              { kind: 'environment', id: 'wsl:ubuntu', name: 'Ubuntu (WSL)' }
+            ]
+          }
+        }),
+        stderr: ''
+      }
+    }
+    if (args[0] === 'worktree' && args[1] === 'show') {
+      const envIdx = args.indexOf('--environment')
+      assert.equal(args[envIdx + 1], 'wsl:ubuntu')
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: {
+            worktree: {
+              id: '01b402a5::/home/wcs/projects/work-project/cloud-his-pro',
+              path: '/home/wcs/projects/work-project/cloud-his-pro',
+              identity: { key: 'wt2:local:4d9e7531-91ec-4131-b045-fe50a8973a86' },
+              environment: { id: 'wsl:ubuntu', name: 'Ubuntu (WSL)' },
+              address: {
+                environment: 'wsl:ubuntu',
+                worktree: 'identity:wt2:local:4d9e7531-91ec-4131-b045-fe50a8973a86'
+              }
+            }
+          }
+        }),
+        stderr: ''
+      }
+    }
+    if (args[0] === 'agent' && args[1] === 'installed') {
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: {
+            agents: [{ id: 'antigravity', name: 'Antigravity', default: true }]
+          }
+        }),
+        stderr: ''
+      }
+    }
+    if (args[0] === 'agent' && args[1] === 'models') {
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: {
+            agent: 'antigravity',
+            models: [{ id: 'gemini-4-neon', label: 'Gemini Neon', isDefault: true, efforts: [] }]
+          }
+        }),
+        stderr: ''
+      }
+    }
+    if (args[0] === 'agent' && args[1] === 'launch') {
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: { outcome: { kind: 'chat', sessionId: 'sess-wsl-probed' } }
+        }),
+        stderr: ''
+      }
+    }
+    throw new Error(`Unexpected CLI args: ${args.join(' ')}`)
+  })
+
+  // Mirrors real Orca desktop behavior: workspace.list/project.list only return local rows,
+  // while workspace.readContext returns the active WSL workspace without hostId.
+  const host = mockHost({
+    results: {
+      'workspace.readContext': {
+        workspaceId: '01b402a5::/home/wcs/projects/work-project/cloud-his-pro',
+        branch: 'wcs',
+        displayName: 'wcs',
+        terminals: []
+      },
+      'workspace.list': {
+        workspaces: [
+          {
+            id: 'local-repo::D:/code/local-app',
+            kind: 'worktree',
+            name: 'main',
+            project: 'local-app',
+            projectId: 'local-repo',
+            path: 'D:/code/local-app',
+            branch: 'main',
+            hostId: 'local'
+          }
+        ],
+        truncated: false
+      },
+      'project.list': {
+        projects: [
+          {
+            id: 'local-repo',
+            name: 'local-app',
+            kind: 'git',
+            hostId: 'local',
+            path: 'D:/code/local-app'
+          }
+        ],
+        truncated: false
+      }
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+  const board = await worker.request('board.get')
+  assert.equal(board.context.hostId, 'runtime:wsl%3Aubuntu')
+  assert.equal(board.context.projectId, '01b402a5::/home/wcs/projects/work-project/cloud-his-pro')
+
+  const catalog = await worker.request('launch.catalog', { agent: 'antigravity' })
+  assert.equal(catalog.available, true)
+  assert.equal(catalog.modelsError, null)
+  assert.equal(catalog.models[0]?.id, 'gemini-4-neon')
+
+  const created = await worker.request('tasks.create', {
+    projectId: board.context.projectId!,
+    prompt: '检查医保状态枚举',
+    launchConfig: { agent: 'antigravity', model: 'gemini-4-neon', effort: 'medium' }
+  })
+  const launched = await worker.request('tasks.launch', { id: created.task.id })
+  assert.equal(launched.ok, true)
+  assert.equal(launched.sessionId, 'sess-wsl-probed')
+  assert.equal(launched.task?.status, 'doing')
+
+  const hostListCalls = calls.filter((c) => c[0] === 'host' && c[1] === 'list')
+  assert.equal(hostListCalls.length, 1)
+
+  const modelsCall = calls.find((c) => c[0] === 'agent' && c[1] === 'models')
+  assert.ok(modelsCall)
+  assert.equal(modelsCall[modelsCall.indexOf('--environment') + 1], 'wsl:ubuntu')
+  assert.equal(
+    modelsCall[modelsCall.indexOf('--worktree') + 1],
+    'identity:wt2:local:4d9e7531-91ec-4131-b045-fe50a8973a86'
+  )
+
+  const launchCall = calls.find((c) => c[0] === 'agent' && c[1] === 'launch')
+  assert.ok(launchCall)
+  assert.equal(launchCall[launchCall.indexOf('--environment') + 1], 'wsl:ubuntu')
+  assert.equal(
+    launchCall[launchCall.indexOf('--worktree') + 1],
+    'identity:wt2:local:4d9e7531-91ec-4131-b045-fe50a8973a86'
+  )
+
+  await worker.deactivate()
+})
+
+test('re-probes external environment and retries tasks.launch after selector_not_found', async () => {
+  let envAvailable = false
+  const launchCalls: string[][] = []
+
+  setCliRunnerForTests(async (args) => {
+    if (args[0] === 'host' && args[1] === 'list') {
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: {
+            hosts: envAvailable
+              ? [{ kind: 'environment', id: 'wsl:ubuntu', name: 'Ubuntu (WSL)' }]
+              : [{ kind: 'local', id: 'local', name: 'this machine' }]
+          }
+        }),
+        stderr: ''
+      }
+    }
+    if (args[0] === 'worktree' && args[1] === 'show') {
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: {
+            worktree: {
+              id: '01b402a5::/home/wcs/app',
+              path: '/home/wcs/app',
+              address: {
+                environment: 'wsl:ubuntu',
+                worktree: 'identity:wt2:local:retry-id'
+              }
+            }
+          }
+        }),
+        stderr: ''
+      }
+    }
+    if (args[0] === 'agent' && args[1] === 'launch') {
+      launchCalls.push([...args])
+      if (!args.includes('--environment')) {
+        envAvailable = true
+        return {
+          stdout: JSON.stringify({
+            ok: false,
+            error: { code: 'selector_not_found', message: 'selector_not_found' }
+          }),
+          stderr: ''
+        }
+      }
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: { outcome: { kind: 'chat', sessionId: 'sess-retry-ok' } }
+        }),
+        stderr: ''
+      }
+    }
+    throw new Error(`Unexpected CLI args: ${args.join(' ')}`)
+  })
+
+  const host = mockHost({
+    results: {
+      'workspace.readContext': {
+        workspaceId: '01b402a5::/home/wcs/app',
+        branch: 'wcs',
+        displayName: 'wcs',
+        terminals: []
+      },
+      'workspace.list': { workspaces: [], truncated: false },
+      'project.list': { projects: [], truncated: false }
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+  const created = await worker.request('tasks.create', {
+    projectId: '01b402a5::/home/wcs/app',
+    prompt: '触发重试',
+    launchConfig: { agent: 'antigravity', model: 'gemini-4-neon', effort: 'medium' }
+  })
+
+  const launched = await worker.request('tasks.launch', { id: created.task.id })
+  assert.equal(launched.ok, true)
+  assert.equal(launched.sessionId, 'sess-retry-ok')
+  assert.equal(launchCalls.length, 2)
+  assert.ok(!launchCalls[0]?.includes('--environment'))
+  assert.equal(launchCalls[1]?.[launchCalls[1].indexOf('--environment') + 1], 'wsl:ubuntu')
+  assert.equal(
+    launchCalls[1]?.[launchCalls[1].indexOf('--worktree') + 1],
+    'identity:wt2:local:retry-id'
+  )
+
+  await worker.deactivate()
+})

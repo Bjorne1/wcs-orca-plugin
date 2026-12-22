@@ -5,9 +5,12 @@ import {
   getActiveWorktree,
   launchAgentChat,
   listAgentModels,
+  listEnvironments,
   listInstalledAgents,
+  showWorktreeInEnvironment,
   type ActiveWorktreeInfo,
-  type CliRunner
+  type CliRunner,
+  type ResolvedWorktreeAddress
 } from './orca-cli'
 import {
   LAUNCH_DEFAULTS_KEY,
@@ -111,6 +114,10 @@ export function environmentFromHostId(hostId: string | null | undefined): string
   return undefined
 }
 
+export function encodeRuntimeHostId(environment: string): string {
+  return `runtime:${encodeURIComponent(environment)}`
+}
+
 function pathMatchesProject(workspacePath: string, projectPath: string): boolean {
   const ws = normalizePath(workspacePath)
   const proj = normalizePath(projectPath)
@@ -121,6 +128,7 @@ function pathMatchesProject(workspacePath: string, projectPath: string): boolean
 async function resolveProjectsAndContext(orca: OrcaWorkerApi): Promise<{
   context: ActiveContext
   projects: ProjectSummary[]
+  matchedLocalWorkspace: boolean
 }> {
   const [rawContext, rawWorkspaces, rawProjects] = await Promise.all([
     orca.host.call('workspace.readContext').catch(() => null),
@@ -153,7 +161,8 @@ async function resolveProjectsAndContext(orca: OrcaWorkerApi): Promise<{
         hostId: null,
         workspaceKind: null
       },
-      projects
+      projects,
+      matchedLocalWorkspace: false
     }
   }
 
@@ -234,7 +243,8 @@ async function resolveProjectsAndContext(orca: OrcaWorkerApi): Promise<{
       hostId: matchedHostId,
       workspaceKind: matchedWs?.kind ?? null
     },
-    projects
+    projects,
+    matchedLocalWorkspace: Boolean(matchedWs)
   }
 }
 
@@ -273,6 +283,33 @@ export function worktreeSelectorFromContext(context: ActiveContext): string | un
   }
 
   return undefined
+}
+
+function candidateWorktreeSelectorsFromContext(context: ActiveContext): string[] {
+  const candidates: string[] = []
+  const add = (sel: string | undefined) => {
+    const trimmed = sel?.trim()
+    if (trimmed && !candidates.includes(trimmed)) {
+      candidates.push(trimmed)
+    }
+  }
+
+  add(worktreeSelectorFromContext(context))
+  if (context.workspacePath?.trim()) {
+    add(`path:${context.workspacePath.trim()}`)
+  }
+  const id = context.workspaceId?.trim()
+  if (id) {
+    const { innerId } = splitRuntimeScopedId(id)
+    if (innerId.startsWith('wt2:')) {
+      add(`identity:${innerId}`)
+    } else if (innerId.includes('::')) {
+      add(`id:${innerId}`)
+    } else if (context.workspaceKind === 'folder') {
+      add(`folder:${innerId}`)
+    }
+  }
+  return candidates
 }
 
 function worktreeSelectorFromActiveInfo(wt: ActiveWorktreeInfo | null): string | undefined {
@@ -335,6 +372,123 @@ export default function activate(orca: OrcaWorkerApi): void {
     return normalizeUiPrefs(await orca.storage.get(UI_PREFS_KEY))
   }
 
+  const ENV_LIST_TTL_MS = 30_000
+  const RESOLVED_ENV_HIT_TTL_MS = 5 * 60_000
+  const RESOLVED_ENV_MISS_TTL_MS = 5_000
+
+  let cachedEnvironments: { values: string[]; fetchedAt: number } | null = null
+  const resolvedEnvByWorkspace = new Map<
+    string,
+    { address: ResolvedWorktreeAddress | null; resolvedAt: number }
+  >()
+  const inFlightEnvProbes = new Map<string, Promise<ResolvedWorktreeAddress | null>>()
+
+  function clearEnvironmentProbeCache(): void {
+    cachedEnvironments = null
+    resolvedEnvByWorkspace.clear()
+  }
+
+  async function getExternalEnvironments(
+    forceRefresh: boolean,
+    signal?: AbortSignal
+  ): Promise<string[]> {
+    const now = Date.now()
+    if (!forceRefresh && cachedEnvironments && now - cachedEnvironments.fetchedAt < ENV_LIST_TTL_MS) {
+      return cachedEnvironments.values
+    }
+    const values = await listEnvironments({ runner: cliRunner, signal })
+    cachedEnvironments = { values, fetchedAt: Date.now() }
+    return values
+  }
+
+  async function probeExternalEnvironment(
+    context: ActiveContext,
+    options: { forceRefresh?: boolean; signal?: AbortSignal } = {}
+  ): Promise<ResolvedWorktreeAddress | null> {
+    const selectors = candidateWorktreeSelectorsFromContext(context)
+    if (selectors.length === 0) return null
+
+    const cacheKey = context.workspaceId?.trim() || context.workspacePath?.trim() || selectors[0]
+    const now = Date.now()
+    if (!options.forceRefresh) {
+      const cached = resolvedEnvByWorkspace.get(cacheKey)
+      if (cached) {
+        const ttl = cached.address ? RESOLVED_ENV_HIT_TTL_MS : RESOLVED_ENV_MISS_TTL_MS
+        if (now - cached.resolvedAt < ttl) {
+          return cached.address
+        }
+      }
+      const inFlight = inFlightEnvProbes.get(cacheKey)
+      if (inFlight) {
+        return inFlight
+      }
+    }
+
+    const probePromise = (async (): Promise<ResolvedWorktreeAddress | null> => {
+      const envs = await getExternalEnvironments(Boolean(options.forceRefresh), options.signal)
+      if (envs.length === 0) {
+        resolvedEnvByWorkspace.set(cacheKey, { address: null, resolvedAt: Date.now() })
+        return null
+      }
+
+      const results = await Promise.all(
+        envs.map(async (env) => {
+          for (const sel of selectors) {
+            const found = await showWorktreeInEnvironment(env, sel, {
+              runner: cliRunner,
+              signal: options.signal
+            })
+            if (found) return found
+          }
+          return null
+        })
+      )
+
+      const matched = results.find((r): r is ResolvedWorktreeAddress => r !== null) ?? null
+      resolvedEnvByWorkspace.set(cacheKey, { address: matched, resolvedAt: Date.now() })
+      return matched
+    })()
+
+    if (!options.forceRefresh) {
+      inFlightEnvProbes.set(cacheKey, probePromise)
+    }
+    try {
+      return await probePromise
+    } finally {
+      if (inFlightEnvProbes.get(cacheKey) === probePromise) {
+        inFlightEnvProbes.delete(cacheKey)
+      }
+    }
+  }
+
+  async function resolveContextWithEnvironment(
+    options: { forceRefresh?: boolean; signal?: AbortSignal } = {}
+  ): Promise<{
+    context: ActiveContext
+    projects: ProjectSummary[]
+    resolvedWorktreeSelector?: string
+  }> {
+    const { context, projects, matchedLocalWorkspace } = await resolveProjectsAndContext(orca)
+    if (
+      !matchedLocalWorkspace &&
+      !context.hostId &&
+      (context.workspaceId || context.workspacePath)
+    ) {
+      const resolved = await probeExternalEnvironment(context, options)
+      if (resolved) {
+        return {
+          context: {
+            ...context,
+            hostId: encodeRuntimeHostId(resolved.environment)
+          },
+          projects,
+          resolvedWorktreeSelector: resolved.worktreeSelector
+        }
+      }
+    }
+    return { context, projects }
+  }
+
   const cachedAgentsByEnv = new Map<string, InstalledAgent[]>()
   const cachedModels = new Map<string, ModelOption[]>()
 
@@ -343,9 +497,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     refresh?: boolean,
     signal?: AbortSignal
   ): Promise<LaunchCatalog> {
-    const [defaults, { context }] = await Promise.all([
+    const [defaults, { context, resolvedWorktreeSelector }] = await Promise.all([
       readLaunchDefaults(),
-      resolveProjectsAndContext(orca)
+      resolveContextWithEnvironment({ forceRefresh: Boolean(refresh), signal })
     ])
     const environment = environmentFromHostId(context.hostId)
     const envCacheKey = environment ?? 'local'
@@ -403,7 +557,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     let models: ModelOption[] = []
     let modelsError: string | null = null
     try {
-      const worktreeSelector = worktreeSelectorFromContext(context)
+      const worktreeSelector = resolvedWorktreeSelector ?? worktreeSelectorFromContext(context)
       const cacheKey = `${selectedAgent}::${envCacheKey}::${worktreeSelector ?? 'host'}`
       if (!cachedModels.has(cacheKey) || refresh) {
         let fetched: ModelOption[]
@@ -466,7 +620,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   async function broadcastContext(): Promise<void> {
-    const { context, projects } = await resolveProjectsAndContext(orca)
+    const { context, projects } = await resolveContextWithEnvironment()
     orca.panels.post('context.changed', { context, projects })
   }
 
@@ -474,15 +628,17 @@ export default function activate(orca: OrcaWorkerApi): void {
     await broadcastContext()
   })
   orca.events.on('workspace.created', async () => {
+    clearEnvironmentProbeCache()
     await broadcastContext()
   })
   orca.events.on('workspace.removed', async () => {
+    clearEnvironmentProbeCache()
     await broadcastContext()
   })
 
   orca.panels.handle('board.get', async () => {
     const [{ context, projects }, tasks, launchDefaults, uiPrefs] = await Promise.all([
-      resolveProjectsAndContext(orca),
+      resolveContextWithEnvironment(),
       readTasks(),
       readLaunchDefaults(),
       readUiPrefs()
@@ -584,10 +740,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   )
 
   orca.panels.handle('tasks.launch', async (input, { signal }) => {
-    const [tasks, defaults, { context }] = await Promise.all([
+    const [tasks, defaults, { context, resolvedWorktreeSelector }] = await Promise.all([
       readTasks(),
       readLaunchDefaults(),
-      resolveProjectsAndContext(orca)
+      resolveContextWithEnvironment({ signal })
     ])
     const task = tasks.find((t) => t.id === input.id)
     if (!task) {
@@ -628,8 +784,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
     }
 
-    const environment = environmentFromHostId(context.hostId)
-    let worktreeSelector = worktreeSelectorFromContext(context)
+    let environment = environmentFromHostId(context.hostId)
+    let worktreeSelector = resolvedWorktreeSelector ?? worktreeSelectorFromContext(context)
     if (!worktreeSelector && !environment) {
       const activeWt = await getActiveWorktree({ runner: cliRunner, signal })
       worktreeSelector = worktreeSelectorFromActiveInfo(activeWt)
@@ -682,8 +838,36 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
     }
 
+    if (!launched.ok && launched.error && /selector_not_found/i.test(launched.error)) {
+      const reprobed = await probeExternalEnvironment(context, { forceRefresh: true, signal })
+      if (
+        reprobed &&
+        (reprobed.environment !== environment || reprobed.worktreeSelector !== worktreeSelector)
+      ) {
+        orca.log(
+          `tasks.launch: selector_not_found on env=${environment ?? 'local'}, retrying on env=${reprobed.environment} wt=${reprobed.worktreeSelector}`
+        )
+        environment = reprobed.environment
+        worktreeSelector = reprobed.worktreeSelector
+        launched = await launchAgentChat(
+          {
+            agent,
+            prompt,
+            worktreeSelector,
+            environment,
+            model: model || undefined,
+            effort: model && effort ? effort : undefined,
+            focus: true
+          },
+          { runner: cliRunner, signal }
+        )
+      }
+    }
+
     if (!launched.ok) {
-      orca.log(`tasks.launch failed (${agent}): ${launched.error ?? 'unknown error'}`)
+      orca.log(
+        `tasks.launch failed (${agent}, env=${environment ?? 'local'}, wt=${worktreeSelector}): ${launched.error ?? 'unknown error'}`
+      )
       return {
         ok: false,
         error: launched.error || '启动 Chat 失败，可直接点击「复制」手动粘贴发送。'

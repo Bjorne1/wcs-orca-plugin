@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.2 (2026-12-22)
+
+### 问题修复
+- **彻底修复 WSL 等非本地工作区启动任务报错 `selector_not_found`**：当 Orca 宿主 `workspace.list` / `project.list` 未返回外部环境（WSL / 配对远端）的工作区与 `hostId` 时，自动通过 `orca host list --include-wsl` 与 `orca worktree show --environment` 探测当前工作区所属环境及规范化选择器并缓存复用，确保获取 Agent / 模型列表与一键启动 Chat 均正确路由到目标环境。
+- **启动兜底重试**：当 `tasks.launch` 遇到 `selector_not_found` 时，自动刷新外部环境缓存并重新探测目标环境后重试，同时保持现有任务的 `projectId` 归属不变。
+
 ## 0.2.1 (2026-12-22)
 
 ### 问题修复

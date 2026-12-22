@@ -257,6 +257,106 @@ export interface ActiveWorktreeInfo {
   branch: string | null
 }
 
+export interface ResolvedWorktreeAddress {
+  environment: string
+  worktreeSelector: string
+}
+
+export async function listEnvironments(
+  options: { runner?: CliRunner; signal?: AbortSignal } = {}
+): Promise<string[]> {
+  const runner = options.runner ?? defaultCliRunner
+  try {
+    const { stdout, stderr } = await runner(['host', 'list', '--include-wsl', '--json'], {
+      timeoutMs: 8000,
+      signal: options.signal
+    })
+    const data = parseJsonEnvelope(stdout, stderr)
+    if (data.ok === false) return []
+    const result = (data.result ?? data) as { hosts?: unknown[] }
+    const rows = Array.isArray(result.hosts) ? result.hosts : []
+    const seen = new Set<string>()
+    const envs: string[] = []
+    for (const row of rows) {
+      if (!row || typeof row !== 'object') continue
+      const host = row as Record<string, unknown>
+      if (host.kind !== 'environment') continue
+      const id = typeof host.id === 'string' ? host.id.trim() : ''
+      if (!id || id === 'local' || seen.has(id)) continue
+      seen.add(id)
+      envs.push(id)
+    }
+    return envs
+  } catch {
+    return []
+  }
+}
+
+export async function showWorktreeInEnvironment(
+  environment: string,
+  worktreeSelector: string,
+  options: { runner?: CliRunner; signal?: AbortSignal } = {}
+): Promise<ResolvedWorktreeAddress | null> {
+  const runner = options.runner ?? defaultCliRunner
+  try {
+    const { stdout, stderr } = await runner(
+      ['worktree', 'show', '--environment', environment, '--worktree', worktreeSelector, '--json'],
+      { timeoutMs: 8000, signal: options.signal }
+    )
+    const data = parseJsonEnvelope(stdout, stderr)
+    if (data.ok === false) return null
+    const result = (data.result ?? data) as Record<string, unknown>
+    const wt =
+      result.worktree && typeof result.worktree === 'object'
+        ? (result.worktree as Record<string, unknown>)
+        : null
+    if (!wt) return null
+    const address =
+      wt.address && typeof wt.address === 'object'
+        ? (wt.address as Record<string, unknown>)
+        : null
+    const envObj =
+      wt.environment && typeof wt.environment === 'object'
+        ? (wt.environment as Record<string, unknown>)
+        : null
+    const identity =
+      wt.identity && typeof wt.identity === 'object'
+        ? (wt.identity as Record<string, unknown>)
+        : null
+
+    const resolvedEnv =
+      (typeof address?.environment === 'string' && address.environment.trim()) ||
+      (typeof envObj?.id === 'string' && envObj.id.trim()) ||
+      environment
+    const addressSelector =
+      typeof address?.worktree === 'string' && address.worktree.trim()
+        ? address.worktree.trim()
+        : null
+    const identityKey =
+      typeof identity?.key === 'string' && identity.key.trim() ? identity.key.trim() : null
+    const wtPath = typeof wt.path === 'string' && wt.path.trim() ? wt.path.trim() : null
+    const wtId = typeof wt.id === 'string' && wt.id.trim() ? wt.id.trim() : null
+
+    const resolvedSelector =
+      addressSelector ||
+      (identityKey
+        ? identityKey.startsWith('identity:')
+          ? identityKey
+          : `identity:${identityKey}`
+        : null) ||
+      (wtPath ? `path:${wtPath}` : null) ||
+      (wtId ? (wtId.includes('::') ? `id:${wtId}` : wtId) : null) ||
+      worktreeSelector
+
+    return {
+      environment: resolvedEnv,
+      worktreeSelector: resolvedSelector
+    }
+  } catch {
+    return null
+  }
+}
+
 export async function getActiveWorktree(
   options: { runner?: CliRunner; signal?: AbortSignal } = {}
 ): Promise<ActiveWorktreeInfo | null> {
