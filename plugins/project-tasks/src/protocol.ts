@@ -1,5 +1,7 @@
 import type {
   ActiveContext,
+  ArchiveSearchResult,
+  ArchiveSummary,
   BoardSnapshot,
   LaunchCatalog,
   LaunchConfig,
@@ -28,6 +30,7 @@ declare module 'orca' {
       output: {
         task: TaskItem
         tasks: TaskItem[]
+        revision: number
       }
     }
     'tasks.update': {
@@ -43,6 +46,9 @@ declare module 'orca' {
       output: {
         task: TaskItem
         tasks: TaskItem[]
+        revision: number
+        archivedCount?: number
+        archiveSummary?: ArchiveSummary
       }
     }
     'tasks.delete': {
@@ -51,6 +57,7 @@ declare module 'orca' {
       }
       output: {
         tasks: TaskItem[]
+        revision: number
       }
     }
     'tasks.reorder': {
@@ -63,6 +70,9 @@ declare module 'orca' {
       output: {
         task: TaskItem
         tasks: TaskItem[]
+        revision: number
+        archivedCount?: number
+        archiveSummary?: ArchiveSummary
       }
     }
     'tasks.clearDone': {
@@ -72,6 +82,7 @@ declare module 'orca' {
       output: {
         removed: number
         tasks: TaskItem[]
+        revision: number
       }
     }
     'tasks.launch': {
@@ -85,9 +96,55 @@ declare module 'orca' {
         ok: boolean
         task?: TaskItem
         tasks?: TaskItem[]
+        revision?: number
         surface?: string | null
         sessionId?: string | null
         error?: string
+      }
+    }
+    'archive.search': {
+      input: {
+        query?: string
+        projectId?: string
+        limit?: number
+        offset?: number
+      }
+      output: ArchiveSearchResult
+    }
+    'archive.restore': {
+      input: {
+        id: string
+        month?: string
+        targetStatus?: 'todo' | 'done'
+      }
+      output: {
+        task: TaskItem
+        tasks: TaskItem[]
+        revision: number
+        archiveSummary: ArchiveSummary
+      }
+    }
+    'archive.delete': {
+      input: {
+        id: string
+        month?: string
+      }
+      output: {
+        removed: boolean
+        revision: number
+        archiveSummary: ArchiveSummary
+      }
+    }
+    'archive.run': {
+      input: {
+        maxAgeDays?: number
+        maxDonePerProject?: number
+      }
+      output: {
+        archived: number
+        tasks: TaskItem[]
+        revision: number
+        archiveSummary: ArchiveSummary
       }
     }
     'launch.catalog': {
@@ -109,7 +166,8 @@ declare module 'orca' {
 
   interface PluginPanelEvents {
     'board.changed': {
-      tasks: TaskItem[]
+      revision: number
+      archiveSummary: ArchiveSummary
     }
     'context.changed': {
       context: ActiveContext

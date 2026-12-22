@@ -22,6 +22,21 @@
             </select>
           </div>
           <button
+            id="archive-toggle"
+            class="icon-pill-btn archive-toggle-btn"
+            type="button"
+            title="搜索已归档任务"
+            aria-label="搜索已归档任务"
+            aria-expanded="false"
+          >
+            <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="21 8 21 21 3 21 3 8"></polyline>
+              <rect x="1" y="3" width="22" height="5"></rect>
+              <line x1="10" y1="12" x2="14" y2="12"></line>
+            </svg>
+            <span id="archive-badge" class="archive-badge hidden">0</span>
+          </button>
+          <button
             id="launch-config-toggle"
             class="icon-pill-btn"
             type="button"
@@ -64,6 +79,27 @@
               <span class="field-label">思考</span>
               <select id="effort-select" class="select compact-select" aria-label="思考模式"></select>
             </label>
+          </div>
+        </section>
+
+        <section id="archive-panel" class="archive-panel hidden" aria-label="已归档任务搜索">
+          <div class="archive-panel-head">
+            <span class="archive-panel-title">已归档任务</span>
+            <span id="archive-panel-meta" class="archive-panel-meta"></span>
+            <button id="archive-close-btn" class="ghost-xs-btn" type="button">收起</button>
+          </div>
+          <div class="archive-search-row">
+            <input
+              id="archive-search-input"
+              class="archive-search-input"
+              type="search"
+              placeholder="搜索归档任务的标题、提示词或 Agent…"
+              aria-label="搜索已归档任务"
+            />
+          </div>
+          <div id="archive-list" class="archive-list"></div>
+          <div id="archive-foot" class="archive-foot hidden">
+            <button id="archive-load-more" class="ghost-xs-btn" type="button">加载更多</button>
           </div>
         </section>
 

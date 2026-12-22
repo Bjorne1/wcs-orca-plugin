@@ -37,6 +37,36 @@ export interface TaskItem {
   lastLaunch?: TaskLaunchInfo | null
 }
 
+export interface ArchivedTaskItem extends TaskItem {
+  status: 'done'
+  archivedAt: number
+}
+
+export interface ArchiveBucketMeta {
+  key: string
+  month: string
+  count: number
+}
+
+export interface ArchiveIndex {
+  version: 1
+  totalCount: number
+  countByProject: Record<string, number>
+  buckets: ArchiveBucketMeta[]
+}
+
+export interface ArchiveSummary {
+  totalCount: number
+  countByProject: Record<string, number>
+}
+
+export interface ArchiveSearchResult {
+  items: ArchivedTaskItem[]
+  totalMatched: number
+  hasMore: boolean
+  totalArchived: number
+}
+
 export interface UiPrefs {
   filter: StatusFilter
   collapsed: Record<TaskStatus, boolean>
@@ -97,6 +127,13 @@ export interface BoardSnapshot {
   tasks: TaskItem[]
   launchDefaults: LaunchDefaults
   uiPrefs: UiPrefs
+  revision: number
+  archiveSummary: ArchiveSummary
+}
+
+export const EMPTY_ARCHIVE_SUMMARY: ArchiveSummary = {
+  totalCount: 0,
+  countByProject: {}
 }
 
 export const DEFAULT_UI_PREFS: UiPrefs = {

@@ -5,10 +5,15 @@ import {
   deleteTask,
   displayTitle,
   launchPromptText,
+  matchesArchiveQuery,
+  mergeArchivedTasks,
   normalizeStoredTasks,
   normalizeUiPrefs,
+  partitionAutoArchivableDoneTasks,
   reorderTask,
   resolveEffectiveLaunchConfig,
+  restoreArchivedTask,
+  tokenizeSearchQuery,
   updateTask
 } from './store'
 import { ALL_PROJECTS_ID, type TaskItem } from './types'
@@ -192,5 +197,91 @@ describe('store', () => {
     })
     assert.equal(resetPrefs.composerLaunch, null)
     assert.equal(resetPrefs.composerHeight, 80)
+  })
+
+  test('partitions done tasks for auto-archive by age and per-project cap without touching todo/doing', () => {
+    const day = 86_400_000
+    const now = 100 * day
+    let tasks: TaskItem[] = []
+
+    // Old todo & doing tasks must never be archived
+    tasks = createTask(tasks, { id: 'old-todo', projectId: 'p1', prompt: '旧待办', now: 1 * day }).tasks
+    tasks = createTask(tasks, { id: 'old-doing', projectId: 'p1', prompt: '旧进行中', now: 1 * day }).tasks
+    tasks = updateTask(tasks, { id: 'old-doing', status: 'doing', now: 2 * day }).tasks
+
+    // One expired done task (10 days old) + three recent done tasks in p1
+    tasks = createTask(tasks, { id: 'done-expired', projectId: 'p1', prompt: '过期已完成', now: 80 * day }).tasks
+    tasks = updateTask(tasks, { id: 'done-expired', status: 'done', now: 90 * day }).tasks
+
+    tasks = createTask(tasks, { id: 'done-r1', projectId: 'p1', prompt: '近期1', now: 95 * day }).tasks
+    tasks = updateTask(tasks, { id: 'done-r1', status: 'done', now: 96 * day }).tasks
+
+    tasks = createTask(tasks, { id: 'done-r2', projectId: 'p1', prompt: '近期2', now: 97 * day }).tasks
+    tasks = updateTask(tasks, { id: 'done-r2', status: 'done', now: 98 * day }).tasks
+
+    tasks = createTask(tasks, { id: 'done-r3', projectId: 'p1', prompt: '近期3', now: 98 * day }).tasks
+    tasks = updateTask(tasks, { id: 'done-r3', status: 'done', now: 99 * day }).tasks
+
+    // Another project p2 has 2 recent done tasks -> should stay intact under maxDonePerProject=2
+    tasks = createTask(tasks, { id: 'p2-done-1', projectId: 'p2', prompt: 'P2-1', now: 98 * day }).tasks
+    tasks = updateTask(tasks, { id: 'p2-done-1', status: 'done', now: 98 * day }).tasks
+    tasks = createTask(tasks, { id: 'p2-done-2', projectId: 'p2', prompt: 'P2-2', now: 99 * day }).tasks
+    tasks = updateTask(tasks, { id: 'p2-done-2', status: 'done', now: 99 * day }).tasks
+
+    const { activeTasks, toArchive } = partitionAutoArchivableDoneTasks(tasks, {
+      now,
+      maxAgeDays: 7,
+      maxDonePerProject: 2
+    })
+
+    // In p1: done-expired (age >= 7d) + done-r1 (3rd newest recent > cap 2) are archived
+    assert.deepEqual(
+      toArchive.map((t) => t.id),
+      ['done-r1', 'done-expired']
+    )
+    assert.ok(toArchive.every((t) => t.archivedAt === now && t.status === 'done'))
+
+    const activeIds = new Set(activeTasks.map((t) => t.id))
+    assert.ok(activeIds.has('old-todo'))
+    assert.ok(activeIds.has('old-doing'))
+    assert.ok(activeIds.has('done-r2'))
+    assert.ok(activeIds.has('done-r3'))
+    assert.ok(activeIds.has('p2-done-1'))
+    assert.ok(activeIds.has('p2-done-2'))
+    assert.ok(!activeIds.has('done-expired'))
+    assert.ok(!activeIds.has('done-r1'))
+  })
+
+  test('merges, searches, and restores archived tasks cleanly', () => {
+    let tasks: TaskItem[] = []
+    tasks = createTask(tasks, {
+      id: 'a1',
+      projectId: 'p1',
+      title: '排查 Redis 超时',
+      prompt: '检查连接池配置与慢日志',
+      launchConfig: { agent: 'codex', model: 'gpt-5', effort: 'high' },
+      now: 100
+    }).tasks
+    tasks = updateTask(tasks, { id: 'a1', status: 'done', now: 200 }).tasks
+
+    const { toArchive } = partitionAutoArchivableDoneTasks(tasks, {
+      now: 300,
+      maxAgeDays: 0,
+      maxDonePerProject: 0
+    })
+    assert.equal(toArchive.length, 1)
+
+    const merged = mergeArchivedTasks(toArchive, toArchive)
+    assert.equal(merged.length, 1)
+
+    assert.equal(matchesArchiveQuery(merged[0]!, tokenizeSearchQuery('redis 慢日志')), true)
+    assert.equal(matchesArchiveQuery(merged[0]!, tokenizeSearchQuery('codex')), true)
+    assert.equal(matchesArchiveQuery(merged[0]!, tokenizeSearchQuery('redis mysql')), false)
+
+    const restored = restoreArchivedTask([], merged[0]!, { targetStatus: 'todo', now: 500 })
+    assert.equal(restored.task.id, 'a1')
+    assert.equal(restored.task.status, 'todo')
+    assert.equal(restored.task.completedAt, null)
+    assert.deepEqual(restored.task.launchConfig, { agent: 'codex', model: 'gpt-5', effort: 'high' })
   })
 })

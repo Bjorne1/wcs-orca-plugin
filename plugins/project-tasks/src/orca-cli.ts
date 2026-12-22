@@ -30,7 +30,18 @@ export interface LaunchChatResult {
   error?: string
 }
 
+let cachedCandidateBinaries: string[] | null = null
+let resolvedBinary: string | null = null
+
+export function resetCliBinaryCacheForTests(): void {
+  cachedCandidateBinaries = null
+  resolvedBinary = null
+}
+
 function candidateBinaries(): string[] {
+  if (cachedCandidateBinaries) {
+    return cachedCandidateBinaries
+  }
   const candidates: string[] = []
   const addIfExists = (p: string) => {
     if (p && existsSync(p) && !candidates.includes(p)) {
@@ -64,6 +75,7 @@ function candidateBinaries(): string[] {
   }
 
   candidates.push('orca')
+  cachedCandidateBinaries = candidates
   return candidates
 }
 
@@ -107,11 +119,24 @@ function execBinary(
 }
 
 export const defaultCliRunner: CliRunner = async (args, options) => {
+  if (resolvedBinary) {
+    try {
+      return await execBinary(resolvedBinary, args, options)
+    } catch (err) {
+      const code = (err as { code?: string | number })?.code
+      if (code !== 'ENOENT') throw err
+      resolvedBinary = null
+      cachedCandidateBinaries = null
+    }
+  }
+
   const bins = candidateBinaries()
   let lastError: unknown
   for (const bin of bins) {
     try {
-      return await execBinary(bin, args, options)
+      const result = await execBinary(bin, args, options)
+      resolvedBinary = bin
+      return result
     } catch (err) {
       lastError = err
       const code = (err as { code?: string | number })?.code

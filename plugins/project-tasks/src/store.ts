@@ -3,6 +3,10 @@ import {
   DEFAULT_LAUNCH_DEFAULTS,
   DEFAULT_UI_PREFS,
   INBOX_PROJECT_ID,
+  type ArchiveBucketMeta,
+  type ArchiveIndex,
+  type ArchiveSummary,
+  type ArchivedTaskItem,
   type LaunchConfig,
   type LaunchDefaults,
   type StatusFilter,
@@ -13,8 +17,17 @@ import {
 } from './types'
 
 export const TASK_STORAGE_KEY = 'tasks:v1'
+export const ARCHIVE_INDEX_KEY = 'archive-index:v1'
+export const ARCHIVE_BUCKET_PREFIX = 'tasks-archive:v1:'
 export const LAUNCH_DEFAULTS_KEY = 'launch-defaults:v1'
 export const UI_PREFS_KEY = 'ui-prefs:v1'
+
+export const AUTO_ARCHIVE_DAYS = 7
+export const MAX_ACTIVE_DONE_PER_PROJECT = 20
+export const DEFAULT_ARCHIVE_SEARCH_LIMIT = 30
+export const MAX_ARCHIVE_SEARCH_LIMIT = 100
+
+const MS_PER_DAY = 86_400_000
 
 export const MAX_TITLE_LENGTH = 160
 export const MAX_PROMPT_LENGTH = 32000
@@ -472,4 +485,264 @@ export function clearDoneTasks(
     removed: tasks.length - next.length,
     tasks: sortTasks(next)
   }
+}
+
+export function archiveMonthFromTimestamp(ts: number): string {
+  const safe = Number.isFinite(ts) && ts > 0 ? ts : Date.now()
+  const d = new Date(safe)
+  const year = d.getFullYear()
+  const month = String(d.getMonth() + 1).padStart(2, '0')
+  return `${year}-${month}`
+}
+
+export function archiveBucketKey(month: string): string {
+  return `${ARCHIVE_BUCKET_PREFIX}${month}`
+}
+
+export function emptyArchiveIndex(): ArchiveIndex {
+  return {
+    version: 1,
+    totalCount: 0,
+    countByProject: {},
+    buckets: []
+  }
+}
+
+export function archiveSummaryFromIndex(index: ArchiveIndex): ArchiveSummary {
+  return {
+    totalCount: index.totalCount,
+    countByProject: { ...index.countByProject }
+  }
+}
+
+export function normalizeArchiveIndex(raw: unknown): ArchiveIndex {
+  if (!raw || typeof raw !== 'object') return emptyArchiveIndex()
+  const obj = raw as Record<string, unknown>
+
+  const bucketsRaw = Array.isArray(obj.buckets) ? obj.buckets : []
+  const seenMonths = new Set<string>()
+  const buckets: ArchiveBucketMeta[] = []
+  for (const item of bucketsRaw) {
+    if (!item || typeof item !== 'object') continue
+    const b = item as Record<string, unknown>
+    const month = typeof b.month === 'string' && /^\d{4}-\d{2}$/.test(b.month) ? b.month : ''
+    if (!month || seenMonths.has(month)) continue
+    const count = typeof b.count === 'number' && Number.isFinite(b.count) && b.count > 0 ? Math.trunc(b.count) : 0
+    if (count <= 0) continue
+    seenMonths.add(month)
+    buckets.push({
+      key: typeof b.key === 'string' && b.key.trim() ? b.key.trim() : archiveBucketKey(month),
+      month,
+      count
+    })
+  }
+  buckets.sort((a, b) => b.month.localeCompare(a.month))
+
+  const countByProject: Record<string, number> = {}
+  if (obj.countByProject && typeof obj.countByProject === 'object') {
+    for (const [k, v] of Object.entries(obj.countByProject as Record<string, unknown>)) {
+      if (k && typeof v === 'number' && Number.isFinite(v) && v > 0) {
+        countByProject[k] = Math.trunc(v)
+      }
+    }
+  }
+
+  const bucketSum = buckets.reduce((acc, b) => acc + b.count, 0)
+  const rawTotal = typeof obj.totalCount === 'number' && Number.isFinite(obj.totalCount) ? Math.trunc(obj.totalCount) : bucketSum
+
+  return {
+    version: 1,
+    totalCount: Math.max(0, bucketSum > 0 ? bucketSum : rawTotal),
+    countByProject,
+    buckets
+  }
+}
+
+function effectiveDoneTime(task: Pick<TaskItem, 'completedAt' | 'updatedAt'>): number {
+  return task.completedAt ?? task.updatedAt
+}
+
+function compareArchivedDesc(a: ArchivedTaskItem, b: ArchivedTaskItem): number {
+  const timeDiff = effectiveDoneTime(b) - effectiveDoneTime(a)
+  if (timeDiff !== 0) return timeDiff
+  return b.archivedAt - a.archivedAt
+}
+
+export function normalizeArchivedTasks(raw: unknown): ArchivedTaskItem[] {
+  const list = Array.isArray(raw)
+    ? raw
+    : raw && typeof raw === 'object' && Array.isArray((raw as { tasks?: unknown }).tasks)
+      ? (raw as { tasks: unknown[] }).tasks
+      : []
+
+  const archivedAtById = new Map<string, number>()
+  for (const entry of list) {
+    if (!entry || typeof entry !== 'object') continue
+    const obj = entry as Record<string, unknown>
+    const id = typeof obj.id === 'string' && obj.id.trim() ? obj.id.trim() : ''
+    if (!id) continue
+    if (typeof obj.archivedAt === 'number' && Number.isFinite(obj.archivedAt)) {
+      archivedAtById.set(id, obj.archivedAt)
+    }
+  }
+
+  const normalized = normalizeStoredTasks(list)
+  const result: ArchivedTaskItem[] = normalized.map((task) => ({
+    ...task,
+    status: 'done',
+    pinned: false,
+    completedAt: task.completedAt ?? task.updatedAt,
+    archivedAt: archivedAtById.get(task.id) ?? task.completedAt ?? task.updatedAt
+  }))
+  result.sort(compareArchivedDesc)
+  return result
+}
+
+export function partitionAutoArchivableDoneTasks(
+  tasks: readonly TaskItem[],
+  options: {
+    now?: number
+    maxAgeDays?: number
+    maxDonePerProject?: number
+  } = {}
+): { activeTasks: TaskItem[]; toArchive: ArchivedTaskItem[] } {
+  const now = options.now ?? Date.now()
+  const maxAgeDays = options.maxAgeDays ?? AUTO_ARCHIVE_DAYS
+  const maxDonePerProject = Math.max(0, options.maxDonePerProject ?? MAX_ACTIVE_DONE_PER_PROJECT)
+  const maxAgeMs = maxAgeDays >= 0 ? maxAgeDays * MS_PER_DAY : Number.POSITIVE_INFINITY
+
+  const doneByProject = new Map<string, TaskItem[]>()
+  for (const task of tasks) {
+    if (task.status !== 'done') continue
+    const list = doneByProject.get(task.projectId)
+    if (list) list.push(task)
+    else doneByProject.set(task.projectId, [task])
+  }
+
+  if (doneByProject.size === 0) {
+    return { activeTasks: [...tasks], toArchive: [] }
+  }
+
+  const archiveIds = new Set<string>()
+  const affectedProjects = new Set<string>()
+
+  for (const [projectId, doneList] of doneByProject) {
+    doneList.sort((a, b) => {
+      const timeDiff = effectiveDoneTime(b) - effectiveDoneTime(a)
+      if (timeDiff !== 0) return timeDiff
+      return a.order - b.order
+    })
+
+    let keptCount = 0
+    for (const task of doneList) {
+      const age = now - effectiveDoneTime(task)
+      const expired = maxAgeMs !== Number.POSITIVE_INFINITY && age >= maxAgeMs
+      if (expired || keptCount >= maxDonePerProject) {
+        archiveIds.add(task.id)
+        affectedProjects.add(projectId)
+      } else {
+        keptCount += 1
+      }
+    }
+  }
+
+  if (archiveIds.size === 0) {
+    return { activeTasks: [...tasks], toArchive: [] }
+  }
+
+  const kept: TaskItem[] = []
+  const toArchive: ArchivedTaskItem[] = []
+  for (const task of tasks) {
+    if (archiveIds.has(task.id)) {
+      toArchive.push({
+        ...task,
+        status: 'done',
+        pinned: false,
+        completedAt: task.completedAt ?? task.updatedAt,
+        archivedAt: now
+      })
+    } else {
+      kept.push(task)
+    }
+  }
+
+  let reindexed = kept
+  for (const projectId of affectedProjects) {
+    reindexed = reindexBucket(reindexed, projectId, 'done')
+  }
+  toArchive.sort(compareArchivedDesc)
+
+  return {
+    activeTasks: sortTasks(reindexed),
+    toArchive
+  }
+}
+
+export function mergeArchivedTasks(
+  existing: readonly ArchivedTaskItem[],
+  incoming: readonly ArchivedTaskItem[]
+): ArchivedTaskItem[] {
+  const byId = new Map<string, ArchivedTaskItem>()
+  for (const item of existing) byId.set(item.id, item)
+  for (const item of incoming) byId.set(item.id, item)
+  return Array.from(byId.values()).sort(compareArchivedDesc)
+}
+
+export function restoreArchivedTask(
+  activeTasks: readonly TaskItem[],
+  archived: ArchivedTaskItem,
+  options: { targetStatus?: 'todo' | 'done'; now?: number } = {}
+): { task: TaskItem; tasks: TaskItem[] } {
+  const now = options.now ?? Date.now()
+  const targetStatus = options.targetStatus ?? 'todo'
+  const withoutDup = activeTasks.filter((t) => t.id !== archived.id)
+
+  const targetBucket = withoutDup
+    .filter((t) => t.projectId === archived.projectId && t.status === targetStatus && (targetStatus !== 'todo' || !t.pinned))
+    .sort((a, b) => a.order - b.order)
+  const order = (targetBucket[0]?.order ?? 0) - 1
+
+  const restored: TaskItem = {
+    id: archived.id,
+    projectId: archived.projectId,
+    title: archived.title,
+    prompt: archived.prompt,
+    status: targetStatus,
+    pinned: false,
+    order,
+    createdAt: archived.createdAt,
+    updatedAt: now,
+    startedAt: archived.startedAt ?? null,
+    completedAt: targetStatus === 'done' ? archived.completedAt ?? now : null,
+    launchConfig: archived.launchConfig ?? null,
+    lastLaunch: archived.lastLaunch ?? null
+  }
+
+  const next = reindexBucket([...withoutDup, restored], restored.projectId, targetStatus)
+  const saved = next.find((t) => t.id === restored.id) ?? restored
+  return { task: saved, tasks: sortTasks(next) }
+}
+
+export function tokenizeSearchQuery(query: string | undefined): string[] {
+  if (!query) return []
+  return query
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean)
+}
+
+export function matchesArchiveQuery(task: ArchivedTaskItem, tokens: readonly string[]): boolean {
+  if (tokens.length === 0) return true
+  const haystack = [
+    task.title,
+    task.prompt,
+    task.lastLaunch?.agent ?? '',
+    task.lastLaunch?.model ?? '',
+    task.launchConfig?.agent ?? '',
+    task.launchConfig?.model ?? ''
+  ]
+    .join('\n')
+    .toLowerCase()
+  return tokens.every((tok) => haystack.includes(tok))
 }

@@ -762,3 +762,315 @@ test('re-probes external environment and retries tasks.launch after selector_not
 
   await worker.deactivate()
 })
+
+test('auto-archives expired done tasks on board.get and supports search, restore, and delete', async () => {
+  const now = Date.now()
+  const tenDaysAgo = now - 10 * 86_400_000
+  const oneHourAgo = now - 3_600_000
+
+  const host = mockHost({
+    results: {
+      'workspace.readContext': {
+        workspaceId: 'ws-1',
+        branch: 'main',
+        displayName: 'main',
+        terminals: []
+      },
+      'workspace.list': {
+        workspaces: [
+          {
+            id: 'ws-1',
+            kind: 'worktree',
+            name: 'main',
+            project: 'demo-repo',
+            projectId: 'proj-demo',
+            path: 'D:/code/demo-repo',
+            branch: 'main',
+            hostId: 'local'
+          }
+        ],
+        truncated: false
+      },
+      'project.list': {
+        projects: [
+          {
+            id: 'proj-demo',
+            name: 'demo-repo',
+            kind: 'git',
+            hostId: 'local',
+            path: 'D:/code/demo-repo'
+          }
+        ],
+        truncated: false
+      }
+    },
+    storage: {
+      'tasks:v1': {
+        version: 1,
+        tasks: [
+          {
+            id: 'old-done-1',
+            projectId: 'proj-demo',
+            title: '历史医保接口排查',
+            prompt: '核对 settlement 状态码',
+            status: 'done',
+            pinned: false,
+            order: 0,
+            createdAt: tenDaysAgo - 1000,
+            updatedAt: tenDaysAgo,
+            completedAt: tenDaysAgo
+          },
+          {
+            id: 'recent-done-1',
+            projectId: 'proj-demo',
+            title: '近期优化',
+            prompt: '检查缓存命中率',
+            status: 'done',
+            pinned: false,
+            order: 1,
+            createdAt: oneHourAgo - 1000,
+            updatedAt: oneHourAgo,
+            completedAt: oneHourAgo
+          },
+          {
+            id: 'other-proj-old-done',
+            projectId: 'proj-other',
+            title: '其他项目旧任务',
+            prompt: '检查结算单导出',
+            status: 'done',
+            pinned: false,
+            order: 0,
+            createdAt: tenDaysAgo - 2000,
+            updatedAt: tenDaysAgo,
+            completedAt: tenDaysAgo
+          }
+        ]
+      }
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+  const snapshot = await worker.request('board.get')
+
+  // Only recent-done-1 remains active; both 10-day-old tasks are auto-archived
+  assert.deepEqual(
+    snapshot.tasks.map((t) => t.id),
+    ['recent-done-1']
+  )
+  assert.equal(snapshot.archiveSummary.totalCount, 2)
+  assert.equal(snapshot.archiveSummary.countByProject['proj-demo'], 1)
+  assert.equal(snapshot.archiveSummary.countByProject['proj-other'], 1)
+
+  // Search scoped to proj-demo
+  const searchDemo = await worker.request('archive.search', {
+    projectId: 'proj-demo',
+    query: 'settlement'
+  })
+  assert.equal(searchDemo.items.length, 1)
+  assert.equal(searchDemo.items[0]?.id, 'old-done-1')
+  assert.equal(searchDemo.hasMore, false)
+  assert.equal(searchDemo.totalArchived, 1)
+
+  // Search across all projects with pagination
+  const page1 = await worker.request('archive.search', {
+    projectId: '__all__',
+    limit: 1,
+    offset: 0
+  })
+  assert.equal(page1.items.length, 1)
+  assert.equal(page1.hasMore, true)
+  assert.equal(page1.totalArchived, 2)
+
+  // Restore old-done-1 back to active todo
+  const restored = await worker.request('archive.restore', {
+    id: 'old-done-1',
+    targetStatus: 'todo'
+  })
+  assert.equal(restored.task.id, 'old-done-1')
+  assert.equal(restored.task.status, 'todo')
+  assert.equal(restored.archiveSummary.totalCount, 1)
+  assert.equal(restored.archiveSummary.countByProject['proj-demo'], undefined)
+  assert.ok(restored.tasks.some((t) => t.id === 'old-done-1' && t.status === 'todo'))
+
+  // Delete remaining archived task and verify bucket & index clean up
+  const deleted = await worker.request('archive.delete', { id: 'other-proj-old-done' })
+  assert.equal(deleted.removed, true)
+  assert.equal(deleted.archiveSummary.totalCount, 0)
+
+  const afterDelete = await worker.request('archive.search', { projectId: '__all__' })
+  assert.equal(afterDelete.items.length, 0)
+  assert.equal(afterDelete.totalArchived, 0)
+
+  await worker.deactivate()
+})
+
+test('auto-archives overflow done tasks when per-project active cap is exceeded and broadcasts lightweight board.changed', async () => {
+  const host = createMockHost()
+  const worker = await mountWorker(main, { host })
+
+  for (let i = 1; i <= 22; i += 1) {
+    const created = await worker.request('tasks.create', {
+      projectId: 'proj-demo',
+      prompt: `完成任务 #${i}`
+    })
+    await worker.request('tasks.update', { id: created.task.id, status: 'done' })
+  }
+
+  const snapshot = await worker.request('board.get')
+  assert.equal(snapshot.tasks.filter((t) => t.status === 'done').length, 20)
+  assert.equal(snapshot.archiveSummary.totalCount, 2)
+  assert.equal(snapshot.archiveSummary.countByProject['proj-demo'], 2)
+
+  // Verify board.changed posts lightweight metadata (revision + archiveSummary), never full tasks
+  const boardPosts = worker.posts.filter((p) => p.event === 'board.changed')
+  assert.ok(boardPosts.length > 0)
+  const lastPayload = boardPosts[boardPosts.length - 1]?.payload as Record<string, unknown>
+  assert.equal(typeof lastPayload.revision, 'number')
+  assert.equal('tasks' in lastPayload, false)
+
+  // Verify in-memory cache avoided re-reading tasks:v1 from storage on every write
+  const taskGets = host.calls.filter(
+    (c) => c.method === 'storage.get' && (c.params as { key?: string })?.key === 'tasks:v1'
+  )
+  assert.equal(taskGets.length, 1)
+
+  await worker.deactivate()
+})
+
+test('deduplicates concurrent launch.catalog CLI calls and skips terminal-only workspace.changed noise', async () => {
+  let installedCalls = 0
+  let modelsCalls = 0
+  setCliRunnerForTests(async (args) => {
+    await new Promise((r) => setTimeout(r, 15))
+    if (args[0] === 'agent' && args[1] === 'installed') {
+      installedCalls += 1
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: { agents: [{ id: 'claude', name: 'Claude', default: true }] }
+        }),
+        stderr: ''
+      }
+    }
+    if (args[0] === 'agent' && args[1] === 'models') {
+      modelsCalls += 1
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: {
+            agent: 'claude',
+            models: [{ id: 'claude-sonnet', label: 'Claude Sonnet', isDefault: true, efforts: [] }]
+          }
+        }),
+        stderr: ''
+      }
+    }
+    throw new Error(`Unexpected CLI args: ${args.join(' ')}`)
+  })
+
+  const host = createMockHost()
+  const worker = await mountWorker(main, { host })
+
+  const [c1, c2] = await Promise.all([
+    worker.request('launch.catalog', { agent: 'claude' }),
+    worker.request('launch.catalog', { agent: 'claude' })
+  ])
+  assert.equal(c1.models[0]?.id, 'claude-sonnet')
+  assert.equal(c2.models[0]?.id, 'claude-sonnet')
+  assert.equal(installedCalls, 1)
+  assert.equal(modelsCalls, 1)
+
+  // First workspace.changed broadcasts; second with only terminal list changed is skipped
+  await worker.emit('workspace.changed', {
+    context: { workspaceId: 'ws-1', branch: 'main', displayName: 'main', terminals: [] }
+  })
+  await worker.emit('workspace.changed', {
+    context: {
+      workspaceId: 'ws-1',
+      branch: 'main',
+      displayName: 'main',
+      terminals: [{ id: 'term-1', title: 'bash' }]
+    }
+  })
+
+  const contextPosts = worker.posts.filter((p) => p.event === 'context.changed')
+  assert.equal(contextPosts.length, 1)
+
+  await worker.deactivate()
+})
+
+test('short-circuits external environment probes on first hit and aborts slower probes', async () => {
+  let slowAborted = false
+  setCliRunnerForTests(async (args, options) => {
+    if (args[0] === 'host' && args[1] === 'list') {
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: {
+            hosts: [
+              { kind: 'environment', id: 'wsl:slow', name: 'Slow WSL' },
+              { kind: 'environment', id: 'wsl:fast', name: 'Fast WSL' }
+            ]
+          }
+        }),
+        stderr: ''
+      }
+    }
+    if (args[0] === 'worktree' && args[1] === 'show') {
+      const env = args[args.indexOf('--environment') + 1]
+      if (env === 'wsl:slow') {
+        return await new Promise((_, reject) => {
+          const timer = setTimeout(() => reject(new Error('timeout')), 5000)
+          const onAbort = () => {
+            clearTimeout(timer)
+            slowAborted = true
+            reject(new Error('aborted'))
+          }
+          if (options?.signal?.aborted) {
+            onAbort()
+            return
+          }
+          options?.signal?.addEventListener('abort', onAbort, { once: true })
+        })
+      }
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: {
+            worktree: {
+              id: 'repo::/home/u/app',
+              path: '/home/u/app',
+              address: { environment: 'wsl:fast', worktree: 'identity:wt2:local:fast-hit' }
+            }
+          }
+        }),
+        stderr: ''
+      }
+    }
+    throw new Error(`Unexpected CLI args: ${args.join(' ')}`)
+  })
+
+  const host = mockHost({
+    results: {
+      'workspace.readContext': {
+        workspaceId: 'repo::/home/u/app',
+        branch: 'main',
+        displayName: 'main',
+        terminals: []
+      },
+      'workspace.list': { workspaces: [], truncated: false },
+      'project.list': { projects: [], truncated: false }
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+  const startedAt = Date.now()
+  const board = await worker.request('board.get')
+  const elapsedMs = Date.now() - startedAt
+
+  assert.equal(board.context.hostId, 'runtime:wsl%3Afast')
+  assert.equal(slowAborted, true)
+  assert.ok(elapsedMs < 1000, `Expected fast short-circuit, took ${elapsedMs}ms`)
+
+  await worker.deactivate()
+})

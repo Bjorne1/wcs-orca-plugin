@@ -13,23 +13,40 @@ import {
   type ResolvedWorktreeAddress
 } from './orca-cli'
 import {
+  ARCHIVE_INDEX_KEY,
+  DEFAULT_ARCHIVE_SEARCH_LIMIT,
   LAUNCH_DEFAULTS_KEY,
+  MAX_ARCHIVE_SEARCH_LIMIT,
   TASK_STORAGE_KEY,
   UI_PREFS_KEY,
+  archiveBucketKey,
+  archiveMonthFromTimestamp,
+  archiveSummaryFromIndex,
   clearDoneTasks,
   createTask,
   deleteTask,
   launchPromptText,
+  matchesArchiveQuery,
+  mergeArchivedTasks,
+  normalizeArchiveIndex,
+  normalizeArchivedTasks,
   normalizeLaunchDefaults,
   normalizeStoredTasks,
   normalizeUiPrefs,
+  partitionAutoArchivableDoneTasks,
   reorderTask,
   resolveEffectiveLaunchConfig,
+  restoreArchivedTask,
+  tokenizeSearchQuery,
   updateTask
 } from './store'
 import {
+  ALL_PROJECTS_ID,
   INBOX_PROJECT_ID,
   type ActiveContext,
+  type ArchiveIndex,
+  type ArchiveSummary,
+  type ArchivedTaskItem,
   type InstalledAgent,
   type LaunchCatalog,
   type LaunchDefaults,
@@ -340,6 +357,50 @@ function worktreeSelectorFromActiveInfo(wt: ActiveWorktreeInfo | null): string |
   return undefined
 }
 
+function setBoundedMap<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
+  if (map.has(key)) {
+    map.delete(key)
+  }
+  map.set(key, value)
+  if (map.size > maxSize) {
+    const oldest = map.keys().next().value
+    if (oldest !== undefined) {
+      map.delete(oldest)
+    }
+  }
+}
+
+function awaitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise
+  if (signal.aborted) {
+    return Promise.reject(Object.assign(new Error('Aborted'), { code: 'cancelled' }))
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(Object.assign(new Error('Aborted'), { code: 'cancelled' }))
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(value)
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(err)
+      }
+    )
+  })
+}
+
+function countByProject(tasks: readonly { projectId: string }[]): Map<string, number> {
+  const counts = new Map<string, number>()
+  for (const t of tasks) {
+    counts.set(t.projectId, (counts.get(t.projectId) ?? 0) + 1)
+  }
+  return counts
+}
+
 export default function activate(orca: OrcaWorkerApi): void {
   let writeChain = Promise.resolve()
 
@@ -352,9 +413,23 @@ export default function activate(orca: OrcaWorkerApi): void {
     return run
   }
 
+  let cachedTasks: TaskItem[] | null = null
+  let cachedArchiveIndex: ArchiveIndex | null = null
+  let cachedLaunchDefaults: LaunchDefaults | null = null
+  let cachedUiPrefs: UiPrefs | null = null
+  let boardRevision = 0
+  let lastAutoArchiveCheckAt = 0
+
+  const AUTO_ARCHIVE_CHECK_INTERVAL_MS = 60 * 60_000
+
   async function readTasks(): Promise<TaskItem[]> {
+    if (cachedTasks !== null) {
+      return cachedTasks
+    }
     const raw = await orca.storage.get(TASK_STORAGE_KEY)
-    return normalizeStoredTasks(raw)
+    const normalized = normalizeStoredTasks(raw)
+    cachedTasks = normalized
+    return normalized
   }
 
   async function writeTasks(tasks: TaskItem[]): Promise<void> {
@@ -362,19 +437,164 @@ export default function activate(orca: OrcaWorkerApi): void {
       version: 1,
       tasks: tasks as unknown as import('orca/worker').JsonValue
     })
+    cachedTasks = tasks
+    boardRevision += 1
+  }
+
+  async function readArchiveIndex(): Promise<ArchiveIndex> {
+    if (cachedArchiveIndex !== null) {
+      return cachedArchiveIndex
+    }
+    const raw = await orca.storage.get(ARCHIVE_INDEX_KEY)
+    const normalized = normalizeArchiveIndex(raw)
+    cachedArchiveIndex = normalized
+    return normalized
+  }
+
+  async function writeArchiveIndex(index: ArchiveIndex): Promise<void> {
+    await orca.storage.set(
+      ARCHIVE_INDEX_KEY,
+      index as unknown as import('orca/worker').JsonValue
+    )
+    cachedArchiveIndex = index
+  }
+
+  async function readArchiveBucket(month: string): Promise<ArchivedTaskItem[]> {
+    const raw = await orca.storage.get(archiveBucketKey(month))
+    return normalizeArchivedTasks(raw)
+  }
+
+  async function writeArchiveBucket(month: string, tasks: ArchivedTaskItem[]): Promise<void> {
+    const key = archiveBucketKey(month)
+    if (tasks.length === 0) {
+      await orca.storage.delete(key)
+      return
+    }
+    await orca.storage.set(key, {
+      version: 1,
+      month,
+      tasks: tasks as unknown as import('orca/worker').JsonValue
+    })
   }
 
   async function readLaunchDefaults(): Promise<LaunchDefaults> {
-    return normalizeLaunchDefaults(await orca.storage.get(LAUNCH_DEFAULTS_KEY))
+    if (cachedLaunchDefaults !== null) {
+      return cachedLaunchDefaults
+    }
+    const normalized = normalizeLaunchDefaults(await orca.storage.get(LAUNCH_DEFAULTS_KEY))
+    cachedLaunchDefaults = normalized
+    return normalized
   }
 
   async function readUiPrefs(): Promise<UiPrefs> {
-    return normalizeUiPrefs(await orca.storage.get(UI_PREFS_KEY))
+    if (cachedUiPrefs !== null) {
+      return cachedUiPrefs
+    }
+    const normalized = normalizeUiPrefs(await orca.storage.get(UI_PREFS_KEY))
+    cachedUiPrefs = normalized
+    return normalized
+  }
+
+  async function postBoardChanged(archiveSummary?: ArchiveSummary): Promise<void> {
+    const summary = archiveSummary ?? archiveSummaryFromIndex(await readArchiveIndex())
+    orca.panels.post('board.changed', {
+      revision: boardRevision,
+      archiveSummary: summary
+    })
+  }
+
+  function applyProjectCountDelta(
+    index: ArchiveIndex,
+    beforeTasks: readonly { projectId: string }[],
+    afterTasks: readonly { projectId: string }[]
+  ): void {
+    const beforeCounts = countByProject(beforeTasks)
+    const afterCounts = countByProject(afterTasks)
+    const projectIds = new Set<string>([...beforeCounts.keys(), ...afterCounts.keys()])
+    for (const pid of projectIds) {
+      const delta = (afterCounts.get(pid) ?? 0) - (beforeCounts.get(pid) ?? 0)
+      if (delta === 0) continue
+      const next = (index.countByProject[pid] ?? 0) + delta
+      if (next > 0) {
+        index.countByProject[pid] = next
+      } else {
+        delete index.countByProject[pid]
+      }
+    }
+  }
+
+  async function archiveTasksIntoBuckets(toArchive: readonly ArchivedTaskItem[]): Promise<ArchiveIndex> {
+    const index = await readArchiveIndex()
+    if (toArchive.length === 0) return index
+
+    const byMonth = new Map<string, ArchivedTaskItem[]>()
+    for (const item of toArchive) {
+      const month = archiveMonthFromTimestamp(item.completedAt ?? item.archivedAt)
+      const group = byMonth.get(month)
+      if (group) group.push(item)
+      else byMonth.set(month, [item])
+    }
+
+    const nextIndex: ArchiveIndex = {
+      version: 1,
+      totalCount: index.totalCount,
+      countByProject: { ...index.countByProject },
+      buckets: index.buckets.map((b) => ({ ...b }))
+    }
+
+    for (const [month, incoming] of byMonth) {
+      const existing = await readArchiveBucket(month)
+      const merged = mergeArchivedTasks(existing, incoming)
+      await writeArchiveBucket(month, merged)
+
+      applyProjectCountDelta(nextIndex, existing, merged)
+      const bucketKey = archiveBucketKey(month)
+      const existingMeta = nextIndex.buckets.find((b) => b.month === month)
+      if (existingMeta) {
+        existingMeta.count = merged.length
+        existingMeta.key = bucketKey
+      } else if (merged.length > 0) {
+        nextIndex.buckets.push({ key: bucketKey, month, count: merged.length })
+      }
+    }
+
+    nextIndex.buckets = nextIndex.buckets
+      .filter((b) => b.count > 0)
+      .sort((a, b) => b.month.localeCompare(a.month))
+    nextIndex.totalCount = nextIndex.buckets.reduce((sum, b) => sum + b.count, 0)
+
+    await writeArchiveIndex(nextIndex)
+    return nextIndex
+  }
+
+  async function archiveDoneTasksInTransaction(
+    tasks: readonly TaskItem[],
+    options?: { now?: number; maxAgeDays?: number; maxDonePerProject?: number }
+  ): Promise<{ archived: number; tasks: TaskItem[]; archiveSummary: ArchiveSummary }> {
+    const { activeTasks, toArchive } = partitionAutoArchivableDoneTasks(tasks, options)
+    lastAutoArchiveCheckAt = options?.now ?? Date.now()
+    if (toArchive.length === 0) {
+      const idx = await readArchiveIndex()
+      return {
+        archived: 0,
+        tasks: tasks as TaskItem[],
+        archiveSummary: archiveSummaryFromIndex(idx)
+      }
+    }
+    // Persist archived buckets first so a mid-flight failure never loses completed tasks.
+    const nextIndex = await archiveTasksIntoBuckets(toArchive)
+    return {
+      archived: toArchive.length,
+      tasks: activeTasks,
+      archiveSummary: archiveSummaryFromIndex(nextIndex)
+    }
   }
 
   const ENV_LIST_TTL_MS = 30_000
   const RESOLVED_ENV_HIT_TTL_MS = 5 * 60_000
   const RESOLVED_ENV_MISS_TTL_MS = 5_000
+  const MAX_CACHED_ENV_PROBES = 128
+  const MAX_CACHED_MODELS = 64
 
   let cachedEnvironments: { values: string[]; fetchedAt: number } | null = null
   const resolvedEnvByWorkspace = new Map<
@@ -420,32 +640,79 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
       const inFlight = inFlightEnvProbes.get(cacheKey)
       if (inFlight) {
-        return inFlight
+        return awaitWithSignal(inFlight, options.signal)
       }
     }
 
     const probePromise = (async (): Promise<ResolvedWorktreeAddress | null> => {
       const envs = await getExternalEnvironments(Boolean(options.forceRefresh), options.signal)
       if (envs.length === 0) {
-        resolvedEnvByWorkspace.set(cacheKey, { address: null, resolvedAt: Date.now() })
+        setBoundedMap(
+          resolvedEnvByWorkspace,
+          cacheKey,
+          { address: null, resolvedAt: Date.now() },
+          MAX_CACHED_ENV_PROBES
+        )
         return null
       }
 
-      const results = await Promise.all(
-        envs.map(async (env) => {
-          for (const sel of selectors) {
-            const found = await showWorktreeInEnvironment(env, sel, {
-              runner: cliRunner,
-              signal: options.signal
-            })
-            if (found) return found
-          }
-          return null
-        })
-      )
+      // Short-circuit as soon as any environment resolves, aborting slower probes.
+      const probeController = new AbortController()
+      const onCallerAbort = () => probeController.abort()
+      if (options.signal) {
+        if (options.signal.aborted) {
+          probeController.abort()
+        } else {
+          options.signal.addEventListener('abort', onCallerAbort, { once: true })
+        }
+      }
 
-      const matched = results.find((r): r is ResolvedWorktreeAddress => r !== null) ?? null
-      resolvedEnvByWorkspace.set(cacheKey, { address: matched, resolvedAt: Date.now() })
+      const matched = await new Promise<ResolvedWorktreeAddress | null>((resolve) => {
+        let settled = false
+        let remaining = envs.length
+
+        for (const env of envs) {
+          void (async () => {
+            try {
+              for (const sel of selectors) {
+                if (settled || probeController.signal.aborted) return null
+                const found = await showWorktreeInEnvironment(env, sel, {
+                  runner: cliRunner,
+                  signal: probeController.signal
+                })
+                if (found) return found
+              }
+              return null
+            } catch {
+              return null
+            }
+          })().then((found) => {
+            if (settled) return
+            if (found) {
+              settled = true
+              probeController.abort()
+              resolve(found)
+              return
+            }
+            remaining -= 1
+            if (remaining === 0) {
+              settled = true
+              resolve(null)
+            }
+          })
+        }
+      }).finally(() => {
+        if (options.signal) {
+          options.signal.removeEventListener('abort', onCallerAbort)
+        }
+      })
+
+      setBoundedMap(
+        resolvedEnvByWorkspace,
+        cacheKey,
+        { address: matched, resolvedAt: Date.now() },
+        MAX_CACHED_ENV_PROBES
+      )
       return matched
     })()
 
@@ -453,7 +720,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       inFlightEnvProbes.set(cacheKey, probePromise)
     }
     try {
-      return await probePromise
+      return await awaitWithSignal(probePromise, options.signal)
     } finally {
       if (inFlightEnvProbes.get(cacheKey) === probePromise) {
         inFlightEnvProbes.delete(cacheKey)
@@ -490,7 +757,130 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   const cachedAgentsByEnv = new Map<string, InstalledAgent[]>()
+  const inFlightAgentsByEnv = new Map<string, Promise<InstalledAgent[]>>()
   const cachedModels = new Map<string, ModelOption[]>()
+  const inFlightModels = new Map<string, Promise<ModelOption[]>>()
+
+  async function fetchInstalledAgents(
+    envCacheKey: string,
+    environment: string | undefined,
+    refresh: boolean,
+    signal?: AbortSignal
+  ): Promise<InstalledAgent[]> {
+    if (!refresh) {
+      const cached = cachedAgentsByEnv.get(envCacheKey)
+      if (cached) return cached
+      const inFlight = inFlightAgentsByEnv.get(envCacheKey)
+      if (inFlight) return awaitWithSignal(inFlight, signal)
+    }
+
+    const fetchPromise = (async () => {
+      let fetched: InstalledAgent[]
+      try {
+        fetched = await listInstalledAgents(cliRunner, refresh ? signal : undefined, { environment })
+      } catch (err) {
+        if (environment) {
+          orca.log(
+            `listInstalledAgents(${environment}) failed, falling back to local: ${
+              err instanceof Error ? err.message : String(err)
+            }`
+          )
+          fetched = await listInstalledAgents(cliRunner, refresh ? signal : undefined)
+        } else {
+          throw err
+        }
+      }
+      cachedAgentsByEnv.set(envCacheKey, fetched)
+      return fetched
+    })()
+
+    if (!refresh) {
+      inFlightAgentsByEnv.set(envCacheKey, fetchPromise)
+    }
+    try {
+      return await awaitWithSignal(fetchPromise, signal)
+    } finally {
+      if (inFlightAgentsByEnv.get(envCacheKey) === fetchPromise) {
+        inFlightAgentsByEnv.delete(envCacheKey)
+      }
+    }
+  }
+
+  async function fetchAgentModels(
+    selectedAgent: string,
+    envCacheKey: string,
+    environment: string | undefined,
+    worktreeSelector: string | undefined,
+    refresh: boolean,
+    signal?: AbortSignal
+  ): Promise<ModelOption[]> {
+    const cacheKey = `${selectedAgent}::${envCacheKey}::${worktreeSelector ?? 'host'}`
+    if (!refresh) {
+      const cached = cachedModels.get(cacheKey)
+      if (cached) return cached
+      const inFlight = inFlightModels.get(cacheKey)
+      if (inFlight) return awaitWithSignal(inFlight, signal)
+    }
+
+    const fetchPromise = (async () => {
+      const reqSignal = refresh ? signal : undefined
+      let fetched: ModelOption[]
+      try {
+        fetched = await listAgentModels(selectedAgent, {
+          worktreeSelector,
+          environment,
+          runner: cliRunner,
+          signal: reqSignal
+        })
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        if (worktreeSelector && /selector_not_found|worktree|not found/i.test(msg)) {
+          orca.log(
+            `listAgentModels(${selectedAgent}, env=${envCacheKey}, wt=${worktreeSelector}) failed (${msg}), retrying without --worktree`
+          )
+          try {
+            fetched = await listAgentModels(selectedAgent, {
+              environment,
+              runner: cliRunner,
+              signal: reqSignal
+            })
+          } catch (envErr) {
+            if (environment) {
+              fetched = await listAgentModels(selectedAgent, {
+                runner: cliRunner,
+                signal: reqSignal
+              })
+            } else {
+              throw envErr
+            }
+          }
+        } else if (environment) {
+          orca.log(
+            `listAgentModels(${selectedAgent}, env=${envCacheKey}) failed (${msg}), retrying on local host`
+          )
+          fetched = await listAgentModels(selectedAgent, {
+            runner: cliRunner,
+            signal: reqSignal
+          })
+        } else {
+          throw err
+        }
+      }
+      setBoundedMap(cachedModels, cacheKey, fetched, MAX_CACHED_MODELS)
+      return fetched
+    })()
+
+    if (!refresh) {
+      inFlightModels.set(cacheKey, fetchPromise)
+    }
+    try {
+      return await awaitWithSignal(fetchPromise, signal)
+    } finally {
+      if (inFlightModels.get(cacheKey) === fetchPromise) {
+        inFlightModels.delete(cacheKey)
+      }
+    }
+  }
 
   async function getLaunchCatalog(
     requestedAgent?: string,
@@ -506,25 +896,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
     let agents: InstalledAgent[]
     try {
-      if (!cachedAgentsByEnv.has(envCacheKey) || refresh) {
-        let fetched: InstalledAgent[]
-        try {
-          fetched = await listInstalledAgents(cliRunner, signal, { environment })
-        } catch (err) {
-          if (environment) {
-            orca.log(
-              `listInstalledAgents(${environment}) failed, falling back to local: ${
-                err instanceof Error ? err.message : String(err)
-              }`
-            )
-            fetched = await listInstalledAgents(cliRunner, signal)
-          } else {
-            throw err
-          }
-        }
-        cachedAgentsByEnv.set(envCacheKey, fetched)
-      }
-      agents = cachedAgentsByEnv.get(envCacheKey) ?? []
+      agents = await fetchInstalledAgents(envCacheKey, environment, Boolean(refresh), signal)
     } catch (err) {
       return {
         available: false,
@@ -558,53 +930,14 @@ export default function activate(orca: OrcaWorkerApi): void {
     let modelsError: string | null = null
     try {
       const worktreeSelector = resolvedWorktreeSelector ?? worktreeSelectorFromContext(context)
-      const cacheKey = `${selectedAgent}::${envCacheKey}::${worktreeSelector ?? 'host'}`
-      if (!cachedModels.has(cacheKey) || refresh) {
-        let fetched: ModelOption[]
-        try {
-          fetched = await listAgentModels(selectedAgent, {
-            worktreeSelector,
-            environment,
-            runner: cliRunner,
-            signal
-          })
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err)
-          if (worktreeSelector && /selector_not_found|worktree|not found/i.test(msg)) {
-            orca.log(
-              `listAgentModels(${selectedAgent}, env=${envCacheKey}, wt=${worktreeSelector}) failed (${msg}), retrying without --worktree`
-            )
-            try {
-              fetched = await listAgentModels(selectedAgent, {
-                environment,
-                runner: cliRunner,
-                signal
-              })
-            } catch (envErr) {
-              if (environment) {
-                fetched = await listAgentModels(selectedAgent, {
-                  runner: cliRunner,
-                  signal
-                })
-              } else {
-                throw envErr
-              }
-            }
-          } else if (environment) {
-            orca.log(
-              `listAgentModels(${selectedAgent}, env=${envCacheKey}) failed (${msg}), retrying on local host`
-            )
-            fetched = await listAgentModels(selectedAgent, {
-              runner: cliRunner,
-              signal
-            })
-          } else {
-            throw err
-          }
-        }
-        cachedModels.set(cacheKey, fetched)
-      }
-      models = cachedModels.get(cacheKey) ?? []
+      models = await fetchAgentModels(
+        selectedAgent,
+        envCacheKey,
+        environment,
+        worktreeSelector,
+        Boolean(refresh),
+        signal
+      )
     } catch (err) {
       modelsError = err instanceof Error ? err.message : String(err)
     }
@@ -619,31 +952,108 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
-  async function broadcastContext(): Promise<void> {
+  let lastWorkspaceFingerprint: string | null = null
+  let contextBroadcastSeq = 0
+  let inFlightContextBroadcast: Promise<void> | null = null
+  let pendingContextRebroadcast = false
+
+  function workspaceEventFingerprint(
+    payload?: { context?: { workspaceId?: string; branch?: string; displayName?: string } | null } | null
+  ): string | null {
+    if (!payload || !('context' in payload)) return null
+    const ctx = payload.context
+    if (!ctx) return 'null'
+    return `${ctx.workspaceId ?? ''}|${ctx.branch ?? ''}|${ctx.displayName ?? ''}`
+  }
+
+  async function runContextBroadcast(): Promise<void> {
+    const seq = ++contextBroadcastSeq
     const { context, projects } = await resolveContextWithEnvironment()
+    if (seq !== contextBroadcastSeq) {
+      return
+    }
     orca.panels.post('context.changed', { context, projects })
   }
 
-  orca.events.on('workspace.changed', async () => {
+  async function broadcastContext(): Promise<void> {
+    if (inFlightContextBroadcast) {
+      pendingContextRebroadcast = true
+      await inFlightContextBroadcast
+      return
+    }
+    const loop = (async () => {
+      do {
+        pendingContextRebroadcast = false
+        await runContextBroadcast()
+      } while (pendingContextRebroadcast)
+    })()
+    inFlightContextBroadcast = loop
+    try {
+      await loop
+    } finally {
+      if (inFlightContextBroadcast === loop) {
+        inFlightContextBroadcast = null
+      }
+    }
+  }
+
+  orca.events.on('workspace.changed', async (payload) => {
+    const fp = workspaceEventFingerprint(payload)
+    // `workspace.changed` also fires when terminals open/close/rename in the same workspace;
+    // skip redundant host queries and broadcasts when workspace identity is unchanged.
+    if (fp !== null && lastWorkspaceFingerprint !== null && fp === lastWorkspaceFingerprint) {
+      return
+    }
+    if (fp !== null) {
+      lastWorkspaceFingerprint = fp
+    }
     await broadcastContext()
   })
   orca.events.on('workspace.created', async () => {
+    lastWorkspaceFingerprint = null
     clearEnvironmentProbeCache()
     await broadcastContext()
   })
   orca.events.on('workspace.removed', async () => {
+    lastWorkspaceFingerprint = null
     clearEnvironmentProbeCache()
     await broadcastContext()
   })
 
   orca.panels.handle('board.get', async () => {
-    const [{ context, projects }, tasks, launchDefaults, uiPrefs] = await Promise.all([
+    const now = Date.now()
+    const shouldCheckArchive =
+      lastAutoArchiveCheckAt === 0 || now - lastAutoArchiveCheckAt >= AUTO_ARCHIVE_CHECK_INTERVAL_MS
+
+    const [{ context, projects }, tasksResult, launchDefaults, uiPrefs] = await Promise.all([
       resolveContextWithEnvironment(),
-      readTasks(),
+      shouldCheckArchive
+        ? serialized(async () => {
+            const current = await readTasks()
+            const archived = await archiveDoneTasksInTransaction(current, { now })
+            if (archived.archived > 0) {
+              await writeTasks(archived.tasks)
+              await postBoardChanged(archived.archiveSummary)
+            }
+            return archived
+          })
+        : Promise.all([readTasks(), readArchiveIndex()]).then(([tasks, idx]) => ({
+            archived: 0,
+            tasks,
+            archiveSummary: archiveSummaryFromIndex(idx)
+          })),
       readLaunchDefaults(),
       readUiPrefs()
     ])
-    return { context, projects, tasks, launchDefaults, uiPrefs }
+    return {
+      context,
+      projects,
+      tasks: tasksResult.tasks,
+      launchDefaults,
+      uiPrefs,
+      revision: boardRevision,
+      archiveSummary: tasksResult.archiveSummary
+    }
   })
 
   orca.panels.handle('tasks.create', (input) =>
@@ -659,18 +1069,35 @@ export default function activate(orca: OrcaWorkerApi): void {
         launchConfig: input.launchConfig
       })
       await writeTasks(tasks)
-      orca.panels.post('board.changed', { tasks })
-      return { task, tasks }
+      await postBoardChanged()
+      return { task, tasks, revision: boardRevision }
     })
   )
 
   orca.panels.handle('tasks.update', (input) =>
     serialized(async () => {
       const current = await readTasks()
-      const { task, tasks } = updateTask(current, input)
-      await writeTasks(tasks)
-      orca.panels.post('board.changed', { tasks })
-      return { task, tasks }
+      const updated = updateTask(current, input)
+      let finalTasks = updated.tasks
+      let archivedCount = 0
+      let archiveSummary: ArchiveSummary | undefined
+
+      if (updated.task.status === 'done') {
+        const archived = await archiveDoneTasksInTransaction(finalTasks)
+        archivedCount = archived.archived
+        archiveSummary = archived.archiveSummary
+        finalTasks = archived.tasks
+      }
+
+      await writeTasks(finalTasks)
+      await postBoardChanged(archiveSummary)
+      return {
+        task: updated.task,
+        tasks: finalTasks,
+        revision: boardRevision,
+        archivedCount: archivedCount > 0 ? archivedCount : undefined,
+        archiveSummary
+      }
     })
   )
 
@@ -679,18 +1106,35 @@ export default function activate(orca: OrcaWorkerApi): void {
       const current = await readTasks()
       const tasks = deleteTask(current, input.id)
       await writeTasks(tasks)
-      orca.panels.post('board.changed', { tasks })
-      return { tasks }
+      await postBoardChanged()
+      return { tasks, revision: boardRevision }
     })
   )
 
   orca.panels.handle('tasks.reorder', (input) =>
     serialized(async () => {
       const current = await readTasks()
-      const { task, tasks } = reorderTask(current, input)
-      await writeTasks(tasks)
-      orca.panels.post('board.changed', { tasks })
-      return { task, tasks }
+      const reordered = reorderTask(current, input)
+      let finalTasks = reordered.tasks
+      let archivedCount = 0
+      let archiveSummary: ArchiveSummary | undefined
+
+      if (reordered.task.status === 'done') {
+        const archived = await archiveDoneTasksInTransaction(finalTasks)
+        archivedCount = archived.archived
+        archiveSummary = archived.archiveSummary
+        finalTasks = archived.tasks
+      }
+
+      await writeTasks(finalTasks)
+      await postBoardChanged(archiveSummary)
+      return {
+        task: reordered.task,
+        tasks: finalTasks,
+        revision: boardRevision,
+        archivedCount: archivedCount > 0 ? archivedCount : undefined,
+        archiveSummary
+      }
     })
   )
 
@@ -700,9 +1144,173 @@ export default function activate(orca: OrcaWorkerApi): void {
       const { removed, tasks } = clearDoneTasks(current, input.projectId)
       if (removed > 0) {
         await writeTasks(tasks)
-        orca.panels.post('board.changed', { tasks })
+        await postBoardChanged()
       }
-      return { removed, tasks }
+      return { removed, tasks, revision: boardRevision }
+    })
+  )
+
+  orca.panels.handle('archive.run', (input) =>
+    serialized(async () => {
+      const current = await readTasks()
+      const result = await archiveDoneTasksInTransaction(current, {
+        maxAgeDays: input?.maxAgeDays,
+        maxDonePerProject: input?.maxDonePerProject
+      })
+      if (result.archived > 0) {
+        await writeTasks(result.tasks)
+        await postBoardChanged(result.archiveSummary)
+      }
+      return {
+        archived: result.archived,
+        tasks: result.tasks,
+        revision: boardRevision,
+        archiveSummary: result.archiveSummary
+      }
+    })
+  )
+
+  orca.panels.handle('archive.search', async (input) => {
+    const index = await readArchiveIndex()
+    const projectFilter =
+      input?.projectId && input.projectId !== ALL_PROJECTS_ID ? input.projectId.trim() : null
+    const totalArchived = projectFilter
+      ? index.countByProject[projectFilter] ?? 0
+      : index.totalCount
+
+    const limit = Math.max(
+      1,
+      Math.min(MAX_ARCHIVE_SEARCH_LIMIT, Math.trunc(input?.limit ?? DEFAULT_ARCHIVE_SEARCH_LIMIT))
+    )
+    const offset = Math.max(0, Math.trunc(input?.offset ?? 0))
+
+    if (totalArchived === 0 || index.buckets.length === 0) {
+      return { items: [], totalMatched: 0, hasMore: false, totalArchived: 0 }
+    }
+
+    const tokens = tokenizeSearchQuery(input?.query)
+    const targetCollect = offset + limit + 1
+    const matched: ArchivedTaskItem[] = []
+
+    for (const bucketMeta of index.buckets) {
+      if (matched.length >= targetCollect) break
+      const bucketTasks = await readArchiveBucket(bucketMeta.month)
+      for (const item of bucketTasks) {
+        if (projectFilter && item.projectId !== projectFilter) continue
+        if (!matchesArchiveQuery(item, tokens)) continue
+        matched.push(item)
+        if (matched.length >= targetCollect) break
+      }
+    }
+
+    const hasMore = matched.length > offset + limit
+    const items = matched.slice(offset, offset + limit)
+    const totalMatched = tokens.length === 0 ? totalArchived : hasMore ? matched.length - 1 : matched.length
+    return {
+      items,
+      totalMatched,
+      hasMore,
+      totalArchived
+    }
+  })
+
+  orca.panels.handle('archive.restore', (input) =>
+    serialized(async () => {
+      const index = await readArchiveIndex()
+      const candidateMonths = input.month
+        ? [input.month, ...index.buckets.map((b) => b.month).filter((m) => m !== input.month)]
+        : index.buckets.map((b) => b.month)
+
+      let foundMonth: string | null = null
+      let foundTask: ArchivedTaskItem | null = null
+      let foundBucketTasks: ArchivedTaskItem[] = []
+
+      for (const month of candidateMonths) {
+        const bucketTasks = await readArchiveBucket(month)
+        const target = bucketTasks.find((t) => t.id === input.id)
+        if (target) {
+          foundMonth = month
+          foundTask = target
+          foundBucketTasks = bucketTasks
+          break
+        }
+      }
+
+      if (!foundTask || !foundMonth) {
+        throw Object.assign(new Error('归档记录不存在'), { code: 'invalid_params' })
+      }
+
+      const remainingBucket = foundBucketTasks.filter((t) => t.id !== foundTask.id)
+      await writeArchiveBucket(foundMonth, remainingBucket)
+
+      const nextIndex: ArchiveIndex = {
+        version: 1,
+        totalCount: index.totalCount,
+        countByProject: { ...index.countByProject },
+        buckets: index.buckets.map((b) => ({ ...b }))
+      }
+      applyProjectCountDelta(nextIndex, foundBucketTasks, remainingBucket)
+      const meta = nextIndex.buckets.find((b) => b.month === foundMonth)
+      if (meta) meta.count = remainingBucket.length
+      nextIndex.buckets = nextIndex.buckets.filter((b) => b.count > 0)
+      nextIndex.totalCount = nextIndex.buckets.reduce((sum, b) => sum + b.count, 0)
+      await writeArchiveIndex(nextIndex)
+
+      const currentActive = await readTasks()
+      const restored = restoreArchivedTask(currentActive, foundTask, {
+        targetStatus: input.targetStatus ?? 'todo'
+      })
+      await writeTasks(restored.tasks)
+      const summary = archiveSummaryFromIndex(nextIndex)
+      await postBoardChanged(summary)
+
+      return {
+        task: restored.task,
+        tasks: restored.tasks,
+        revision: boardRevision,
+        archiveSummary: summary
+      }
+    })
+  )
+
+  orca.panels.handle('archive.delete', (input) =>
+    serialized(async () => {
+      const index = await readArchiveIndex()
+      const candidateMonths = input.month
+        ? [input.month, ...index.buckets.map((b) => b.month).filter((m) => m !== input.month)]
+        : index.buckets.map((b) => b.month)
+
+      for (const month of candidateMonths) {
+        const bucketTasks = await readArchiveBucket(month)
+        if (!bucketTasks.some((t) => t.id === input.id)) continue
+
+        const remaining = bucketTasks.filter((t) => t.id !== input.id)
+        await writeArchiveBucket(month, remaining)
+
+        const nextIndex: ArchiveIndex = {
+          version: 1,
+          totalCount: index.totalCount,
+          countByProject: { ...index.countByProject },
+          buckets: index.buckets.map((b) => ({ ...b }))
+        }
+        applyProjectCountDelta(nextIndex, bucketTasks, remaining)
+        const meta = nextIndex.buckets.find((b) => b.month === month)
+        if (meta) meta.count = remaining.length
+        nextIndex.buckets = nextIndex.buckets.filter((b) => b.count > 0)
+        nextIndex.totalCount = nextIndex.buckets.reduce((sum, b) => sum + b.count, 0)
+        await writeArchiveIndex(nextIndex)
+
+        boardRevision += 1
+        const summary = archiveSummaryFromIndex(nextIndex)
+        await postBoardChanged(summary)
+        return { removed: true, revision: boardRevision, archiveSummary: summary }
+      }
+
+      return {
+        removed: false,
+        revision: boardRevision,
+        archiveSummary: archiveSummaryFromIndex(index)
+      }
     })
   )
 
@@ -714,6 +1322,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     serialized(async () => {
       const next = normalizeLaunchDefaults(input)
       await orca.storage.set(LAUNCH_DEFAULTS_KEY, next as unknown as import('orca/worker').JsonValue)
+      cachedLaunchDefaults = next
       orca.panels.post('launchDefaults.changed', next)
       return next
     })
@@ -734,6 +1343,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           'composerHeight' in input ? input.composerHeight : current.composerHeight ?? null
       })
       await orca.storage.set(UI_PREFS_KEY, next as unknown as import('orca/worker').JsonValue)
+      cachedUiPrefs = next
       orca.panels.post('uiPrefs.changed', next)
       return next
     })
@@ -891,7 +1501,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         }
       })
       await writeTasks(result.tasks)
-      orca.panels.post('board.changed', { tasks: result.tasks })
+      await postBoardChanged()
       return result
     })
 
@@ -899,6 +1509,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       ok: true,
       task: saved?.task,
       tasks: saved?.tasks,
+      revision: boardRevision,
       surface: launched.surface,
       sessionId: launched.sessionId
     }

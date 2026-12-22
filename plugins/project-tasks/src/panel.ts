@@ -2,8 +2,11 @@ import {
   ALL_PROJECTS_ID,
   DEFAULT_LAUNCH_DEFAULTS,
   DEFAULT_UI_PREFS,
+  EMPTY_ARCHIVE_SUMMARY,
   INBOX_PROJECT_ID,
   type ActiveContext,
+  type ArchiveSummary,
+  type ArchivedTaskItem,
   type InstalledAgent,
   type LaunchConfig,
   type LaunchDefaults,
@@ -17,6 +20,7 @@ import {
 import {
   MAX_COMPOSER_HEIGHT,
   MIN_COMPOSER_HEIGHT,
+  displayTitle,
   resolveEffectiveLaunchConfig
 } from './store'
 import './protocol'
@@ -29,6 +33,10 @@ const STATUS_META: Record<TaskStatus, { label: string; empty: string }> = {
 
 const SECTION_ORDER: readonly TaskStatus[] = ['todo', 'doing', 'done']
 const DEFAULT_COMPOSER_HEIGHT = 88
+const ARCHIVE_PAGE_SIZE = 30
+const COPY_ICON_PATH =
+  'M8 8H6a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-2M10 4h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-8a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z'
+const CHECK_ICON_PATH = 'M20 6L9 17l-5-5'
 
 interface EditDraft {
   id: string
@@ -37,10 +45,19 @@ interface EditDraft {
   launchConfig: LaunchConfig
 }
 
+interface GroupedTasks {
+  todo: TaskItem[]
+  doing: TaskItem[]
+  done: TaskItem[]
+  total: number
+}
+
 interface PanelState {
   context: ActiveContext
   projects: ProjectSummary[]
   tasks: TaskItem[]
+  boardRevision: number
+  archiveSummary: ArchiveSummary
   selectedProjectId: string
   followActiveProject: boolean
   launchDefaults: LaunchDefaults
@@ -54,6 +71,13 @@ interface PanelState {
   modelsErrorByAgent: Map<string, string | null>
   loadingAgents: Set<string>
   configOpen: boolean
+  archiveOpen: boolean
+  archiveQuery: string
+  archiveItems: ArchivedTaskItem[]
+  archiveLoading: boolean
+  archiveHasMore: boolean
+  archiveTotalMatched: number
+  archiveExpandedIds: Set<string>
   editingId: string | null
   editDraft: EditDraft | null
   configuringTaskId: string | null
@@ -75,6 +99,8 @@ const state: PanelState = {
   },
   projects: [],
   tasks: [],
+  boardRevision: 0,
+  archiveSummary: { ...EMPTY_ARCHIVE_SUMMARY, countByProject: {} },
   selectedProjectId: INBOX_PROJECT_ID,
   followActiveProject: true,
   launchDefaults: { ...DEFAULT_LAUNCH_DEFAULTS },
@@ -93,6 +119,13 @@ const state: PanelState = {
   modelsErrorByAgent: new Map(),
   loadingAgents: new Set(),
   configOpen: false,
+  archiveOpen: false,
+  archiveQuery: '',
+  archiveItems: [],
+  archiveLoading: false,
+  archiveHasMore: false,
+  archiveTotalMatched: 0,
+  archiveExpandedIds: new Set(),
   editingId: null,
   editDraft: null,
   configuringTaskId: null,
@@ -105,6 +138,15 @@ const state: PanelState = {
 
 const elProjectSelect = document.getElementById('project-select') as HTMLSelectElement
 const elFilterSelect = document.getElementById('filter-select') as HTMLSelectElement
+const elArchiveToggle = document.getElementById('archive-toggle') as HTMLButtonElement
+const elArchiveBadge = document.getElementById('archive-badge') as HTMLSpanElement
+const elArchivePanel = document.getElementById('archive-panel') as HTMLElement
+const elArchivePanelMeta = document.getElementById('archive-panel-meta') as HTMLSpanElement
+const elArchiveCloseBtn = document.getElementById('archive-close-btn') as HTMLButtonElement
+const elArchiveSearchInput = document.getElementById('archive-search-input') as HTMLInputElement
+const elArchiveList = document.getElementById('archive-list') as HTMLElement
+const elArchiveFoot = document.getElementById('archive-foot') as HTMLElement
+const elArchiveLoadMore = document.getElementById('archive-load-more') as HTMLButtonElement
 const elLaunchConfigToggle = document.getElementById('launch-config-toggle') as HTMLButtonElement
 const elLaunchConfigSummary = document.getElementById('launch-config-summary') as HTMLSpanElement
 const elLaunchConfigPanel = document.getElementById('launch-config-panel') as HTMLElement
@@ -130,7 +172,19 @@ let toastTimer: number | null = null
 let copyTimer: number | null = null
 let clearDoneTimer: number | null = null
 let heightSaveTimer: number | null = null
+let archiveSearchTimer: number | null = null
+let archiveSearchSeq = 0
 let lastAppliedComposerHeight = DEFAULT_COMPOSER_HEIGHT
+let activeDropIndicator: { el: HTMLElement; cls: string } | null = null
+
+const pendingHiddenRender = {
+  all: false,
+  board: false,
+  launch: false,
+  filter: false,
+  composerLaunch: false,
+  archive: false
+}
 
 function showToast(message: string, isError = false): void {
   if (toastTimer !== null) window.clearTimeout(toastTimer)
@@ -173,13 +227,51 @@ function visibleTasks(): TaskItem[] {
   return state.tasks.filter((t) => t.projectId === state.selectedProjectId)
 }
 
+function compareTasksInStatus(status: TaskStatus, a: TaskItem, b: TaskItem): number {
+  if (status === 'todo' && a.pinned !== b.pinned) return a.pinned ? -1 : 1
+  return a.order - b.order || b.updatedAt - a.updatedAt
+}
+
+function groupVisibleTasks(): GroupedTasks {
+  const todo: TaskItem[] = []
+  const doing: TaskItem[] = []
+  const done: TaskItem[] = []
+  const allProjects = state.selectedProjectId === ALL_PROJECTS_ID
+  for (const task of state.tasks) {
+    if (!allProjects && task.projectId !== state.selectedProjectId) continue
+    if (task.status === 'todo') todo.push(task)
+    else if (task.status === 'doing') doing.push(task)
+    else done.push(task)
+  }
+  todo.sort((a, b) => compareTasksInStatus('todo', a, b))
+  doing.sort((a, b) => compareTasksInStatus('doing', a, b))
+  done.sort((a, b) => compareTasksInStatus('done', a, b))
+  return {
+    todo,
+    doing,
+    done,
+    total: todo.length + doing.length + done.length
+  }
+}
+
 function tasksByStatus(status: TaskStatus): TaskItem[] {
-  return visibleTasks()
-    .filter((t) => t.status === status)
-    .sort((a, b) => {
-      if (status === 'todo' && a.pinned !== b.pinned) return a.pinned ? -1 : 1
-      return a.order - b.order || b.updatedAt - a.updatedAt
-    })
+  return groupVisibleTasks()[status]
+}
+
+function archivedCountForSelectedProject(): number {
+  if (state.selectedProjectId === ALL_PROJECTS_ID) {
+    return state.archiveSummary.totalCount
+  }
+  return state.archiveSummary.countByProject[state.selectedProjectId] ?? 0
+}
+
+function formatShortDate(ts: number | null | undefined): string {
+  if (!ts || !Number.isFinite(ts)) return ''
+  const d = new Date(ts)
+  const y = d.getFullYear()
+  const m = String(d.getMonth() + 1).padStart(2, '0')
+  const day = String(d.getDate()).padStart(2, '0')
+  return `${y}-${m}-${day}`
 }
 
 function taskPromptForCopy(task: TaskItem): string {
@@ -520,18 +612,13 @@ function renderProjectSelect(): void {
       : `归属项目：${targetName}`
 }
 
-function renderFilterSelect(): void {
-  const items = visibleTasks()
-  const todoCount = items.filter((t) => t.status === 'todo').length
-  const doingCount = items.filter((t) => t.status === 'doing').length
-  const doneCount = items.filter((t) => t.status === 'done').length
-  const total = items.length
-
+function renderFilterSelect(grouped?: GroupedTasks): void {
+  const g = grouped ?? groupVisibleTasks()
   const labels: Record<StatusFilter, string> = {
-    all: `全部 (${total})`,
-    todo: `待办 (${todoCount})`,
-    doing: `进行中 (${doingCount})`,
-    done: `已完成 (${doneCount})`
+    all: `全部 (${g.total})`,
+    todo: `待办 (${g.todo.length})`,
+    doing: `进行中 (${g.doing.length})`,
+    done: `已完成 (${g.done.length})`
   }
 
   for (const opt of Array.from(elFilterSelect.options)) {
@@ -539,6 +626,245 @@ function renderFilterSelect(): void {
     if (labels[val]) opt.textContent = labels[val]
   }
   elFilterSelect.value = state.uiPrefs.filter
+}
+
+function renderArchiveToggle(): void {
+  const count = archivedCountForSelectedProject()
+  elArchiveToggle.classList.toggle('active', state.archiveOpen)
+  elArchiveToggle.setAttribute('aria-expanded', String(state.archiveOpen))
+  if (count > 0) {
+    elArchiveBadge.textContent = count > 999 ? '999+' : String(count)
+    elArchiveBadge.classList.remove('hidden')
+    elArchiveToggle.title = `搜索已归档任务（当前范围 ${count} 条）`
+  } else {
+    elArchiveBadge.classList.add('hidden')
+    elArchiveToggle.title = '搜索已归档任务'
+  }
+}
+
+function renderArchivePanel(): void {
+  elArchivePanel.classList.toggle('hidden', !state.archiveOpen)
+  renderArchiveToggle()
+  if (!state.archiveOpen) {
+    if (elArchiveList.childNodes.length > 0) {
+      elArchiveList.replaceChildren()
+    }
+    elArchiveFoot.classList.add('hidden')
+    return
+  }
+
+  const totalInScope = archivedCountForSelectedProject()
+  const scopeLabel =
+    state.selectedProjectId === ALL_PROJECTS_ID ? '全部项目' : projectNameById(state.selectedProjectId)
+  if (state.archiveLoading && state.archiveItems.length === 0) {
+    elArchivePanelMeta.textContent = '搜索中…'
+  } else if (state.archiveQuery.trim()) {
+    elArchivePanelMeta.textContent = state.archiveHasMore
+      ? `${scopeLabel} · 匹配 ${state.archiveItems.length}+ 条`
+      : `${scopeLabel} · 匹配 ${state.archiveItems.length} 条`
+  } else {
+    elArchivePanelMeta.textContent = `${scopeLabel} · 共 ${totalInScope} 条`
+  }
+
+  elArchiveList.replaceChildren()
+  if (state.archiveLoading && state.archiveItems.length === 0) {
+    const empty = document.createElement('div')
+    empty.className = 'empty-hint'
+    empty.textContent = '正在加载已归档任务…'
+    elArchiveList.appendChild(empty)
+    elArchiveFoot.classList.add('hidden')
+    return
+  }
+
+  if (state.archiveItems.length === 0) {
+    const empty = document.createElement('div')
+    empty.className = 'empty-hint'
+    empty.textContent = state.archiveQuery.trim()
+      ? '没有匹配的归档任务'
+      : '当前范围暂无已归档任务（已完成超 7 天或每项目超 20 条会自动归档）'
+    elArchiveList.appendChild(empty)
+    elArchiveFoot.classList.add('hidden')
+    return
+  }
+
+  for (const item of state.archiveItems) {
+    const row = document.createElement('article')
+    row.className = state.archiveExpandedIds.has(item.id)
+      ? 'archive-item expanded'
+      : 'archive-item'
+
+    const body = document.createElement('div')
+    body.className = 'archive-item-body'
+    body.addEventListener('click', () => {
+      if (state.archiveExpandedIds.has(item.id)) state.archiveExpandedIds.delete(item.id)
+      else state.archiveExpandedIds.add(item.id)
+      row.classList.toggle('expanded')
+    })
+
+    const titleEl = document.createElement('div')
+    titleEl.className = 'archive-item-title'
+    titleEl.textContent = displayTitle(item)
+    body.appendChild(titleEl)
+
+    const promptText = item.prompt.trim()
+    if (promptText && promptText !== titleEl.textContent) {
+      const promptEl = document.createElement('div')
+      promptEl.className = 'archive-item-prompt'
+      promptEl.textContent = promptText
+      body.appendChild(promptEl)
+    }
+
+    row.appendChild(body)
+
+    const foot = document.createElement('div')
+    foot.className = 'archive-item-foot'
+
+    const meta = document.createElement('div')
+    meta.className = 'card-meta'
+    const doneDate = formatShortDate(item.completedAt ?? item.archivedAt)
+    if (doneDate) {
+      const datePill = document.createElement('span')
+      datePill.className = 'meta-pill'
+      datePill.textContent = doneDate
+      meta.appendChild(datePill)
+    }
+    if (state.selectedProjectId === ALL_PROJECTS_ID) {
+      const projPill = document.createElement('span')
+      projPill.className = 'meta-pill'
+      projPill.textContent = projectNameById(item.projectId)
+      meta.appendChild(projPill)
+    }
+    if (item.lastLaunch?.agent) {
+      const agentPill = document.createElement('span')
+      agentPill.className = 'meta-pill accent'
+      agentPill.textContent = shortAgentName(item.lastLaunch.agent)
+      meta.appendChild(agentPill)
+    }
+    foot.appendChild(meta)
+
+    const actions = document.createElement('div')
+    actions.className = 'archive-item-actions'
+
+    const copyBtn = document.createElement('button')
+    copyBtn.type = 'button'
+    copyBtn.className = 'ghost-xs-btn'
+    copyBtn.textContent = '复制'
+    copyBtn.title = '复制提示词到剪贴板'
+    copyBtn.addEventListener('click', (e) => {
+      e.stopPropagation()
+      void copyText(taskPromptForCopy(item)).then((ok) => {
+        showToast(ok ? '已复制归档提示词' : '复制失败', !ok)
+      })
+    })
+
+    const restoreBtn = document.createElement('button')
+    restoreBtn.type = 'button'
+    restoreBtn.className = 'ghost-xs-btn'
+    restoreBtn.textContent = '恢复待办'
+    restoreBtn.title = '从归档恢复到待办列表'
+    restoreBtn.addEventListener('click', (e) => {
+      e.stopPropagation()
+      void handleRestoreArchived(item)
+    })
+
+    const delBtn = document.createElement('button')
+    delBtn.type = 'button'
+    delBtn.className = 'ghost-xs-btn'
+    delBtn.textContent = '删除'
+    delBtn.title = '永久删除该归档任务'
+    delBtn.addEventListener('click', (e) => {
+      e.stopPropagation()
+      void handleDeleteArchived(item)
+    })
+
+    actions.append(copyBtn, restoreBtn, delBtn)
+    foot.appendChild(actions)
+    row.appendChild(foot)
+    elArchiveList.appendChild(row)
+  }
+
+  elArchiveFoot.classList.toggle('hidden', !state.archiveHasMore)
+  elArchiveLoadMore.disabled = state.archiveLoading
+  elArchiveLoadMore.textContent = state.archiveLoading ? '加载中…' : '加载更多'
+}
+
+function openArchivePanel(focusSearch = false): void {
+  state.archiveOpen = true
+  if (state.configOpen) {
+    state.configOpen = false
+    renderLaunchConfig()
+  }
+  renderArchivePanel()
+  void searchArchive(true)
+  if (focusSearch) {
+    queueMicrotask(() => {
+      elArchiveSearchInput.focus()
+      elArchiveSearchInput.select()
+    })
+  }
+}
+
+async function searchArchive(reset: boolean): Promise<void> {
+  const seq = ++archiveSearchSeq
+  const offset = reset ? 0 : state.archiveItems.length
+  state.archiveLoading = true
+  renderArchivePanel()
+  try {
+    const payload: { query?: string; projectId?: string; limit?: number; offset?: number } = {
+      projectId: state.selectedProjectId,
+      limit: ARCHIVE_PAGE_SIZE,
+      offset
+    }
+    const q = state.archiveQuery.trim()
+    if (q) payload.query = q
+    const res = await orca.plugin.request('archive.search', payload)
+    if (seq !== archiveSearchSeq) return
+    state.archiveItems = reset ? res.items : [...state.archiveItems, ...res.items]
+    state.archiveHasMore = res.hasMore
+    state.archiveTotalMatched = res.totalMatched
+  } catch (err) {
+    if (seq !== archiveSearchSeq) return
+    showToast(err instanceof Error ? err.message : '搜索归档失败', true)
+  } finally {
+    if (seq === archiveSearchSeq) {
+      state.archiveLoading = false
+      renderArchivePanel()
+    }
+  }
+}
+
+async function handleRestoreArchived(item: ArchivedTaskItem): Promise<void> {
+  try {
+    const res = await orca.plugin.request('archive.restore', {
+      id: item.id,
+      targetStatus: 'todo'
+    })
+    state.tasks = res.tasks
+    state.boardRevision = res.revision
+    state.archiveSummary = res.archiveSummary
+    state.archiveItems = state.archiveItems.filter((a) => a.id !== item.id)
+    renderAll()
+    renderArchivePanel()
+    showToast('已恢复到待办')
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : '恢复失败', true)
+  }
+}
+
+async function handleDeleteArchived(item: ArchivedTaskItem): Promise<void> {
+  try {
+    const res = await orca.plugin.request('archive.delete', { id: item.id })
+    state.boardRevision = res.revision
+    state.archiveSummary = res.archiveSummary
+    state.archiveItems = state.archiveItems.filter((a) => a.id !== item.id)
+    renderArchivePanel()
+    if (!state.uiPrefs.collapsed.done || state.uiPrefs.filter === 'done') {
+      renderBoard()
+    }
+    showToast('已删除归档记录')
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : '删除归档失败', true)
+  }
 }
 
 function renderLaunchConfig(): void {
@@ -766,6 +1092,8 @@ function buildEditForm(task: TaskItem): HTMLElement {
         launchConfig: { ...draft.launchConfig }
       })
       state.tasks = res.tasks
+      state.boardRevision = Math.max(state.boardRevision, res.revision)
+      if (res.archiveSummary) state.archiveSummary = res.archiveSummary
       state.editingId = null
       state.editDraft = null
       renderAll()
@@ -933,8 +1261,7 @@ function buildCard(task: TaskItem, index: number): HTMLElement {
     if (e.dataTransfer) e.dataTransfer.dropEffect = 'move'
     const rect = card.getBoundingClientRect()
     const before = e.clientY < rect.top + rect.height / 2
-    clearDropIndicators()
-    card.classList.add(before ? 'drop-before' : 'drop-after')
+    setDropIndicator(card, before ? 'drop-before' : 'drop-after')
   })
   card.addEventListener('drop', (e) => {
     e.preventDefault()
@@ -1022,11 +1349,13 @@ function buildCard(task: TaskItem, index: number): HTMLElement {
     metaPills.push(projPill)
   }
 
+  let todoLaunchSummary: { text: string; tooltip: string } | null = null
   if (task.status === 'todo') {
     const eff = resolveEffectiveLaunchConfig(task.launchConfig, state.launchDefaults)
     const isCustom = !launchConfigsEqual(eff, state.launchDefaults)
     const isOpen = state.configuringTaskId === task.id
     const summary = formatLaunchSummary(eff.agent, eff.model, eff.effort)
+    todoLaunchSummary = summary
 
     const launchPill = document.createElement('button')
     launchPill.type = 'button'
@@ -1104,11 +1433,10 @@ function buildCard(task: TaskItem, index: number): HTMLElement {
     const launchBtn = document.createElement('button')
     launchBtn.type = 'button'
     launchBtn.className = 'action-btn launch-btn'
+    launchBtn.dataset.role = 'launch-btn'
     const launching = state.launchingIds.has(task.id)
     launchBtn.disabled = launching
-    const eff = resolveEffectiveLaunchConfig(task.launchConfig, state.launchDefaults)
-    const summary = formatLaunchSummary(eff.agent, eff.model, eff.effort)
-    launchBtn.title = `在当前工作区新开 Chat 发送提示词并移入进行中\n${summary.tooltip}`
+    launchBtn.title = `在当前工作区新开 Chat 发送提示词并移入进行中\n${todoLaunchSummary?.tooltip ?? ''}`
     launchBtn.appendChild(createSvg('M6 4l14 8-14 8V4z'))
     const label = document.createElement('span')
     label.textContent = launching ? '启动中…' : '启动'
@@ -1123,7 +1451,7 @@ function buildCard(task: TaskItem, index: number): HTMLElement {
     completeBtn.type = 'button'
     completeBtn.className = 'action-btn complete-btn'
     completeBtn.title = '标记为已完成'
-    completeBtn.appendChild(createSvg('M20 6L9 17l-5-5'))
+    completeBtn.appendChild(createSvg(CHECK_ICON_PATH))
     const label = document.createElement('span')
     label.textContent = '完成'
     completeBtn.appendChild(label)
@@ -1150,16 +1478,11 @@ function buildCard(task: TaskItem, index: number): HTMLElement {
 
   const copyBtn = document.createElement('button')
   copyBtn.type = 'button'
+  copyBtn.dataset.role = 'copy-btn'
   const isCopied = state.copiedId === task.id
   copyBtn.className = isCopied ? 'action-btn copied' : 'action-btn'
   copyBtn.title = '复制提示词到剪贴板'
-  copyBtn.appendChild(
-    createSvg(
-      isCopied
-        ? 'M20 6L9 17l-5-5'
-        : 'M8 8H6a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-2M10 4h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-8a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z'
-    )
-  )
+  copyBtn.appendChild(createSvg(isCopied ? CHECK_ICON_PATH : COPY_ICON_PATH))
   const copyLabel = document.createElement('span')
   copyLabel.textContent = isCopied ? '已复制' : '复制'
   copyBtn.appendChild(copyLabel)
@@ -1249,9 +1572,18 @@ function buildCard(task: TaskItem, index: number): HTMLElement {
 }
 
 function clearDropIndicators(): void {
-  elBoard.querySelectorAll('.drop-before, .drop-after, .drag-over').forEach((node) => {
-    node.classList.remove('drop-before', 'drop-after', 'drag-over')
-  })
+  if (!activeDropIndicator) return
+  activeDropIndicator.el.classList.remove(activeDropIndicator.cls)
+  activeDropIndicator = null
+}
+
+function setDropIndicator(el: HTMLElement, cls: string): void {
+  if (activeDropIndicator && activeDropIndicator.el === el && activeDropIndicator.cls === cls) {
+    return
+  }
+  clearDropIndicators()
+  el.classList.add(cls)
+  activeDropIndicator = { el, cls }
 }
 
 function bindDropTarget(target: HTMLElement, status: TaskStatus): void {
@@ -1259,12 +1591,15 @@ function bindDropTarget(target: HTMLElement, status: TaskStatus): void {
     if (!state.draggingId) return
     e.preventDefault()
     if (e.dataTransfer) e.dataTransfer.dropEffect = 'move'
-    clearDropIndicators()
-    target.classList.add('drag-over')
+    setDropIndicator(target, 'drag-over')
   })
   target.addEventListener('dragleave', (e) => {
     if (e.relatedTarget && target.contains(e.relatedTarget as Node)) return
-    target.classList.remove('drag-over')
+    if (activeDropIndicator?.el === target) {
+      clearDropIndicators()
+    } else {
+      target.classList.remove('drag-over')
+    }
   })
   target.addEventListener('drop', (e) => {
     e.preventDefault()
@@ -1277,13 +1612,56 @@ function bindDropTarget(target: HTMLElement, status: TaskStatus): void {
   })
 }
 
-function renderBoard(): void {
+function findCardElement(taskId: string): HTMLElement | null {
+  for (const card of Array.from(elBoard.querySelectorAll<HTMLElement>('article.card'))) {
+    if (card.dataset.id === taskId) return card
+  }
+  return null
+}
+
+function updateCardCopyButton(taskId: string, copied: boolean): void {
+  const card = findCardElement(taskId)
+  const btn = card?.querySelector<HTMLButtonElement>('[data-role="copy-btn"]')
+  if (!btn) return
+  btn.classList.toggle('copied', copied)
+  const path = btn.querySelector('svg path')
+  if (path) {
+    path.setAttribute('d', copied ? CHECK_ICON_PATH : COPY_ICON_PATH)
+  }
+  const label = btn.querySelector('span')
+  if (label) {
+    label.textContent = copied ? '已复制' : '复制'
+  }
+}
+
+function updateCardLaunchingButton(taskId: string, launching: boolean): void {
+  const card = findCardElement(taskId)
+  const btn = card?.querySelector<HTMLButtonElement>('[data-role="launch-btn"]')
+  if (!btn) return
+  btn.disabled = launching
+  const label = btn.querySelector('span')
+  if (label) {
+    label.textContent = launching ? '启动中…' : '启动'
+  }
+}
+
+function updateClearDoneButton(confirming: boolean): void {
+  const btn = elBoard.querySelector<HTMLButtonElement>('[data-role="clear-done-btn"]')
+  if (!btn) return
+  btn.classList.toggle('danger-confirm', confirming)
+  btn.textContent = confirming ? '确认清空?' : '清空'
+}
+
+function renderBoard(grouped?: GroupedTasks): void {
+  clearDropIndicators()
   elBoard.replaceChildren()
+  const g = grouped ?? groupVisibleTasks()
   const filter = state.uiPrefs.filter
   const statusesToShow: readonly TaskStatus[] = filter === 'all' ? SECTION_ORDER : [filter]
+  const archivedCount = archivedCountForSelectedProject()
 
   for (const status of statusesToShow) {
-    const items = tasksByStatus(status)
+    const items = g[status]
     const isSingleView = filter !== 'all'
     const collapsed = isSingleView ? false : Boolean(state.uiPrefs.collapsed[status])
 
@@ -1324,6 +1702,7 @@ function renderBoard(): void {
     if (status === 'done' && items.length > 0) {
       const clearBtn = document.createElement('button')
       clearBtn.type = 'button'
+      clearBtn.dataset.role = 'clear-done-btn'
       clearBtn.className = state.confirmClearDone ? 'ghost-xs-btn danger-confirm' : 'ghost-xs-btn'
       clearBtn.textContent = state.confirmClearDone ? '确认清空?' : '清空'
       clearBtn.addEventListener('click', (e) => {
@@ -1339,15 +1718,29 @@ function renderBoard(): void {
     list.className = 'section-list'
     bindDropTarget(list, status)
 
-    if (items.length === 0) {
-      const empty = document.createElement('div')
-      empty.className = 'empty-hint'
-      empty.textContent = STATUS_META[status].empty
-      list.appendChild(empty)
-    } else {
-      items.forEach((task, idx) => {
-        list.appendChild(buildCard(task, idx))
-      })
+    // Skip constructing card DOM inside collapsed sections; built on demand when expanded.
+    if (!collapsed) {
+      if (items.length === 0) {
+        const empty = document.createElement('div')
+        empty.className = 'empty-hint'
+        empty.textContent = STATUS_META[status].empty
+        list.appendChild(empty)
+      } else {
+        items.forEach((task, idx) => {
+          list.appendChild(buildCard(task, idx))
+        })
+      }
+
+      if (status === 'done' && archivedCount > 0) {
+        const archiveHintBtn = document.createElement('button')
+        archiveHintBtn.type = 'button'
+        archiveHintBtn.className = 'archive-hint-btn'
+        archiveHintBtn.textContent = `另有 ${archivedCount} 条更早的已完成任务已自动归档 · 点击搜索`
+        archiveHintBtn.addEventListener('click', () => {
+          openArchivePanel(true)
+        })
+        list.appendChild(archiveHintBtn)
+      }
     }
 
     section.appendChild(list)
@@ -1357,10 +1750,12 @@ function renderBoard(): void {
 
 function renderAll(): void {
   renderProjectSelect()
-  renderFilterSelect()
+  const grouped = groupVisibleTasks()
+  renderFilterSelect(grouped)
+  renderArchiveToggle()
   renderLaunchConfig()
   renderComposerLaunchBar()
-  renderBoard()
+  renderBoard(grouped)
 }
 
 function renderCatalogDependentViews(): void {
@@ -1373,19 +1768,69 @@ function renderCatalogDependentViews(): void {
   }
 }
 
+function flushHiddenRendersIfVisible(): void {
+  if (document.hidden) return
+  if (pendingHiddenRender.all) {
+    pendingHiddenRender.all = false
+    pendingHiddenRender.board = false
+    pendingHiddenRender.launch = false
+    pendingHiddenRender.filter = false
+    pendingHiddenRender.composerLaunch = false
+    pendingHiddenRender.archive = false
+    renderAll()
+    if (state.archiveOpen) {
+      renderArchivePanel()
+    }
+    return
+  }
+  let grouped: GroupedTasks | undefined
+  if (pendingHiddenRender.filter) {
+    pendingHiddenRender.filter = false
+    grouped = groupVisibleTasks()
+    renderFilterSelect(grouped)
+  }
+  if (pendingHiddenRender.launch) {
+    pendingHiddenRender.launch = false
+    renderLaunchConfig()
+  }
+  if (pendingHiddenRender.composerLaunch) {
+    pendingHiddenRender.composerLaunch = false
+    renderComposerLaunchBar()
+  }
+  if (pendingHiddenRender.archive) {
+    pendingHiddenRender.archive = false
+    renderArchivePanel()
+  }
+  if (pendingHiddenRender.board) {
+    pendingHiddenRender.board = false
+    if (!state.editingId) {
+      renderBoard(grouped)
+    }
+  }
+}
+
 async function loadBoard(): Promise<void> {
   try {
     const snapshot = await orca.plugin.request('board.get')
     state.context = snapshot.context
     state.projects = snapshot.projects
     state.tasks = snapshot.tasks
+    state.boardRevision = snapshot.revision
+    state.archiveSummary = snapshot.archiveSummary
     state.launchDefaults = snapshot.launchDefaults
     state.uiPrefs = snapshot.uiPrefs
     applyComposerHeight(state.uiPrefs.composerHeight)
     if (state.followActiveProject) {
       state.selectedProjectId = activeProjectIdOrInbox()
     }
-    renderAll()
+    if (document.hidden) {
+      pendingHiddenRender.all = true
+    } else {
+      renderAll()
+      if (state.archiveOpen) {
+        void searchArchive(true)
+      }
+    }
   } catch (err) {
     showToast(err instanceof Error ? err.message : '加载任务看板失败', true)
   }
@@ -1438,6 +1883,9 @@ async function preloadRelevantCatalogs(refresh = false): Promise<void> {
   agentSet.add(state.launchDefaults.agent)
   agentSet.add(getComposerLaunch().agent)
   for (const task of visibleTasks()) {
+    if (task.status === 'done' && state.uiPrefs.collapsed.done && state.uiPrefs.filter === 'all') {
+      continue
+    }
     if (task.launchConfig?.agent) agentSet.add(task.launchConfig.agent)
     if (task.lastLaunch?.agent) agentSet.add(task.lastLaunch.agent)
   }
@@ -1460,30 +1908,64 @@ async function saveLaunchDefaults(next: LaunchDefaults): Promise<void> {
   renderComposerLaunchBar()
   if (!state.editingId) renderBoard()
   try {
-    state.launchDefaults = await orca.plugin.request('launch.saveDefaults', next)
-    renderLaunchConfig()
-    renderComposerLaunchBar()
-    if (!state.editingId) renderBoard()
+    const saved = await orca.plugin.request('launch.saveDefaults', next)
+    if (!launchConfigsEqual(saved, state.launchDefaults)) {
+      state.launchDefaults = saved
+      renderLaunchConfig()
+      renderComposerLaunchBar()
+      if (!state.editingId) renderBoard()
+    }
   } catch (err) {
     showToast(err instanceof Error ? err.message : '保存启动配置失败', true)
   }
 }
 
+function launchConfigNullableEqual(a: LaunchConfig | null | undefined, b: LaunchConfig | null | undefined): boolean {
+  if (!a && !b) return true
+  if (!a || !b) return false
+  return launchConfigsEqual(a, b)
+}
+
+function uiPrefsEqual(a: UiPrefs, b: UiPrefs): boolean {
+  return (
+    a.filter === b.filter &&
+    a.collapsed.todo === b.collapsed.todo &&
+    a.collapsed.doing === b.collapsed.doing &&
+    a.collapsed.done === b.collapsed.done &&
+    (a.composerHeight ?? null) === (b.composerHeight ?? null) &&
+    launchConfigNullableEqual(a.composerLaunch, b.composerLaunch)
+  )
+}
+
 async function saveUiPrefs(patch: Partial<UiPrefs>): Promise<void> {
-  state.uiPrefs = {
-    filter: patch.filter ?? state.uiPrefs.filter,
+  const prev = state.uiPrefs
+  const next: UiPrefs = {
+    filter: patch.filter ?? prev.filter,
     collapsed: {
-      ...state.uiPrefs.collapsed,
+      ...prev.collapsed,
       ...(patch.collapsed ?? {})
     },
     composerLaunch:
-      'composerLaunch' in patch ? patch.composerLaunch ?? null : state.uiPrefs.composerLaunch ?? null,
+      'composerLaunch' in patch ? patch.composerLaunch ?? null : prev.composerLaunch ?? null,
     composerHeight:
-      'composerHeight' in patch ? patch.composerHeight ?? null : state.uiPrefs.composerHeight ?? null
+      'composerHeight' in patch ? patch.composerHeight ?? null : prev.composerHeight ?? null
   }
-  renderFilterSelect()
-  renderComposerLaunchBar()
-  if ('filter' in patch || 'collapsed' in patch) {
+  state.uiPrefs = next
+
+  const filterChanged = next.filter !== prev.filter
+  const collapsedChanged =
+    next.collapsed.todo !== prev.collapsed.todo ||
+    next.collapsed.doing !== prev.collapsed.doing ||
+    next.collapsed.done !== prev.collapsed.done
+  const composerLaunchChanged = !launchConfigNullableEqual(next.composerLaunch, prev.composerLaunch)
+
+  if (filterChanged) {
+    renderFilterSelect()
+  }
+  if (composerLaunchChanged) {
+    renderComposerLaunchBar()
+  }
+  if (filterChanged || collapsedChanged) {
     renderBoard()
   }
 
@@ -1495,8 +1977,17 @@ async function saveUiPrefs(patch: Partial<UiPrefs>): Promise<void> {
   if ('composerHeight' in patch) payload.composerHeight = patch.composerHeight ?? null
 
   try {
-    state.uiPrefs = await orca.plugin.request('ui.savePrefs', payload)
-    renderComposerLaunchBar()
+    const saved = await orca.plugin.request('ui.savePrefs', payload)
+    if (!uiPrefsEqual(saved, state.uiPrefs)) {
+      const prevSaved = state.uiPrefs
+      state.uiPrefs = saved
+      if ((saved.composerHeight ?? null) !== (prevSaved.composerHeight ?? null)) {
+        applyComposerHeight(saved.composerHeight)
+      }
+      if (!launchConfigNullableEqual(saved.composerLaunch, prevSaved.composerLaunch)) {
+        renderComposerLaunchBar()
+      }
+    }
   } catch {
     // Keep optimistic local UI state
   }
@@ -1522,6 +2013,8 @@ async function updateTaskLaunchConfig(
       launchConfig
     })
     state.tasks = res.tasks
+    state.boardRevision = Math.max(state.boardRevision, res.revision)
+    if (res.archiveSummary) state.archiveSummary = res.archiveSummary
     renderBoard()
   } catch (err) {
     showToast(err instanceof Error ? err.message : '更新任务启动配置失败', true)
@@ -1544,6 +2037,7 @@ async function handleCreateTask(): Promise<void> {
       launchConfig: currentLaunch
     })
     state.tasks = res.tasks
+    state.boardRevision = Math.max(state.boardRevision, res.revision)
     elComposerTitle.value = ''
     elComposerPrompt.value = ''
     elComposerTitle.classList.add('hidden')
@@ -1565,6 +2059,8 @@ async function toggleTaskPinned(task: TaskItem): Promise<void> {
       pinned: !task.pinned
     })
     state.tasks = res.tasks
+    state.boardRevision = Math.max(state.boardRevision, res.revision)
+    if (res.archiveSummary) state.archiveSummary = res.archiveSummary
     renderAll()
     showToast(res.task.pinned ? '已置顶' : '已取消置顶')
   } catch (err) {
@@ -1576,6 +2072,8 @@ async function changeTaskStatus(id: string, status: TaskStatus): Promise<void> {
   try {
     const res = await orca.plugin.request('tasks.update', { id, status })
     state.tasks = res.tasks
+    state.boardRevision = Math.max(state.boardRevision, res.revision)
+    if (res.archiveSummary) state.archiveSummary = res.archiveSummary
     if (state.configuringTaskId === id && status !== 'todo') {
       state.configuringTaskId = null
     }
@@ -1585,8 +2083,15 @@ async function changeTaskStatus(id: string, status: TaskStatus): Promise<void> {
       await saveUiPrefs({ collapsed: { ...state.uiPrefs.collapsed, todo: false } })
     }
     renderAll()
+    if (state.archiveOpen && res.archivedCount) {
+      void searchArchive(true)
+    }
     if (status === 'done') {
-      showToast('已标记为已完成')
+      showToast(
+        res.archivedCount
+          ? `已标记为已完成（${res.archivedCount} 条较早任务已自动归档）`
+          : '已标记为已完成'
+      )
     } else if (status === 'doing') {
       showToast('已移入进行中')
     } else if (status === 'todo') {
@@ -1605,7 +2110,12 @@ async function reorderTask(
   try {
     const res = await orca.plugin.request('tasks.reorder', { id, targetStatus, targetIndex })
     state.tasks = res.tasks
+    state.boardRevision = Math.max(state.boardRevision, res.revision)
+    if (res.archiveSummary) state.archiveSummary = res.archiveSummary
     renderAll()
+    if (state.archiveOpen && res.archivedCount) {
+      void searchArchive(true)
+    }
   } catch (err) {
     showToast(err instanceof Error ? err.message : '排序失败', true)
   }
@@ -1615,6 +2125,7 @@ async function removeTask(id: string): Promise<void> {
   try {
     const res = await orca.plugin.request('tasks.delete', { id })
     state.tasks = res.tasks
+    state.boardRevision = Math.max(state.boardRevision, res.revision)
     if (state.editingId === id) {
       state.editingId = null
       state.editDraft = null
@@ -1631,12 +2142,12 @@ async function removeTask(id: string): Promise<void> {
 async function handleClearDone(): Promise<void> {
   if (!state.confirmClearDone) {
     state.confirmClearDone = true
-    renderBoard()
+    updateClearDoneButton(true)
     if (clearDoneTimer !== null) window.clearTimeout(clearDoneTimer)
     clearDoneTimer = window.setTimeout(() => {
       state.confirmClearDone = false
       clearDoneTimer = null
-      renderBoard()
+      updateClearDoneButton(false)
     }, 3000)
     return
   }
@@ -1651,6 +2162,7 @@ async function handleClearDone(): Promise<void> {
       projectId: state.selectedProjectId
     })
     state.tasks = res.tasks
+    state.boardRevision = Math.max(state.boardRevision, res.revision)
     renderAll()
     showToast(`已清空 ${res.removed} 条已完成任务`)
   } catch (err) {
@@ -1664,14 +2176,18 @@ async function handleCopyTask(task: TaskItem): Promise<void> {
     showToast('复制失败，请点击卡片展开后手动选中复制', true)
     return
   }
+  const prevCopied = state.copiedId
+  if (prevCopied && prevCopied !== task.id) {
+    updateCardCopyButton(prevCopied, false)
+  }
   state.copiedId = task.id
-  renderBoard()
+  updateCardCopyButton(task.id, true)
   showToast('已复制提示词')
   if (copyTimer !== null) window.clearTimeout(copyTimer)
   copyTimer = window.setTimeout(() => {
     if (state.copiedId === task.id) {
       state.copiedId = null
-      renderBoard()
+      updateCardCopyButton(task.id, false)
     }
     copyTimer = null
   }, 1600)
@@ -1680,15 +2196,20 @@ async function handleCopyTask(task: TaskItem): Promise<void> {
 async function launchTask(task: TaskItem): Promise<void> {
   if (state.launchingIds.has(task.id)) return
   state.launchingIds.add(task.id)
-  renderBoard()
+  updateCardLaunchingButton(task.id, true)
+  let succeeded = false
   try {
     const res = await orca.plugin.request('tasks.launch', { id: task.id }, { timeoutMs: 60000 })
     if (!res.ok) {
       showToast(res.error || '启动失败，可点「复制」手动发送', true)
       return
     }
+    succeeded = true
     if (res.tasks) {
       state.tasks = res.tasks
+    }
+    if (typeof res.revision === 'number') {
+      state.boardRevision = Math.max(state.boardRevision, res.revision)
     }
     if (state.configuringTaskId === task.id) {
       state.configuringTaskId = null
@@ -1696,6 +2217,7 @@ async function launchTask(task: TaskItem): Promise<void> {
     if (state.uiPrefs.collapsed.doing) {
       await saveUiPrefs({ collapsed: { ...state.uiPrefs.collapsed, doing: false } })
     }
+    state.launchingIds.delete(task.id)
     renderAll()
     const agentLabel = res.task?.lastLaunch?.agent
       ? shortAgentName(res.task.lastLaunch.agent)
@@ -1705,7 +2227,9 @@ async function launchTask(task: TaskItem): Promise<void> {
     showToast(err instanceof Error ? err.message : '启动失败，可点「复制」手动发送', true)
   } finally {
     state.launchingIds.delete(task.id)
-    renderBoard()
+    if (!succeeded) {
+      updateCardLaunchingButton(task.id, false)
+    }
   }
 }
 
@@ -1768,6 +2292,9 @@ elProjectSelect.addEventListener('change', () => {
   state.followActiveProject = state.selectedProjectId === activeProjectIdOrInbox()
   state.confirmClearDone = false
   renderAll()
+  if (state.archiveOpen) {
+    void searchArchive(true)
+  }
   void preloadRelevantCatalogs(false)
 })
 
@@ -1776,8 +2303,55 @@ elFilterSelect.addEventListener('change', () => {
   void saveUiPrefs({ filter: nextFilter })
 })
 
+elArchiveToggle.addEventListener('click', () => {
+  if (state.archiveOpen) {
+    state.archiveOpen = false
+    renderArchivePanel()
+  } else {
+    openArchivePanel(true)
+  }
+})
+
+elArchiveCloseBtn.addEventListener('click', () => {
+  state.archiveOpen = false
+  renderArchivePanel()
+})
+
+elArchiveSearchInput.addEventListener('input', () => {
+  state.archiveQuery = elArchiveSearchInput.value
+  if (archiveSearchTimer !== null) window.clearTimeout(archiveSearchTimer)
+  archiveSearchTimer = window.setTimeout(() => {
+    archiveSearchTimer = null
+    void searchArchive(true)
+  }, 180)
+})
+
+elArchiveSearchInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    e.preventDefault()
+    if (state.archiveQuery) {
+      state.archiveQuery = ''
+      elArchiveSearchInput.value = ''
+      void searchArchive(true)
+    } else {
+      state.archiveOpen = false
+      renderArchivePanel()
+    }
+  }
+})
+
+elArchiveLoadMore.addEventListener('click', () => {
+  if (!state.archiveLoading && state.archiveHasMore) {
+    void searchArchive(false)
+  }
+})
+
 elLaunchConfigToggle.addEventListener('click', () => {
   state.configOpen = !state.configOpen
+  if (state.configOpen && state.archiveOpen) {
+    state.archiveOpen = false
+    renderArchivePanel()
+  }
   renderLaunchConfig()
   if (state.configOpen) {
     void ensureAgentCatalog(state.launchDefaults.agent, false)
@@ -1862,19 +2436,36 @@ elComposer.addEventListener('submit', (e) => {
   void handleCreateTask()
 })
 
-orca.plugin.on('board.changed', ({ tasks }) => {
-  state.tasks = tasks
-  renderAll()
+orca.plugin.on('board.changed', ({ revision, archiveSummary }) => {
+  state.archiveSummary = archiveSummary
+  if (revision <= state.boardRevision) {
+    // Originating panel already applied this mutation from its RPC response.
+    if (document.hidden) {
+      pendingHiddenRender.archive = true
+    } else {
+      renderArchiveToggle()
+    }
+    return
+  }
+  void loadBoard()
 })
 
 orca.plugin.on('context.changed', ({ context, projects }) => {
   const prevHostId = state.context.hostId ?? null
+  const prevProjectId = state.selectedProjectId
   state.context = context
   state.projects = projects
   if (state.followActiveProject) {
     state.selectedProjectId = activeProjectIdOrInbox()
   }
-  renderAll()
+  if (document.hidden) {
+    pendingHiddenRender.all = true
+  } else {
+    renderAll()
+    if (state.archiveOpen && state.selectedProjectId !== prevProjectId) {
+      void searchArchive(true)
+    }
+  }
   if ((context.hostId ?? null) !== prevHostId) {
     state.modelsByAgent.clear()
     state.modelsErrorByAgent.clear()
@@ -1883,18 +2474,52 @@ orca.plugin.on('context.changed', ({ context, projects }) => {
 })
 
 orca.plugin.on('launchDefaults.changed', (defaults) => {
+  if (launchConfigsEqual(defaults, state.launchDefaults)) return
   state.launchDefaults = defaults
+  if (document.hidden) {
+    pendingHiddenRender.launch = true
+    pendingHiddenRender.composerLaunch = true
+    pendingHiddenRender.board = true
+    return
+  }
   renderLaunchConfig()
   renderComposerLaunchBar()
   if (!state.editingId) renderBoard()
 })
 
 orca.plugin.on('uiPrefs.changed', (prefs) => {
+  const prev = state.uiPrefs
+  if (uiPrefsEqual(prefs, prev)) return
   state.uiPrefs = prefs
-  applyComposerHeight(prefs.composerHeight)
-  renderFilterSelect()
-  renderComposerLaunchBar()
-  if (!state.editingId) renderBoard()
+
+  const heightChanged = (prefs.composerHeight ?? null) !== (prev.composerHeight ?? null)
+  const filterChanged = prefs.filter !== prev.filter
+  const collapsedChanged =
+    prefs.collapsed.todo !== prev.collapsed.todo ||
+    prefs.collapsed.doing !== prev.collapsed.doing ||
+    prefs.collapsed.done !== prev.collapsed.done
+  const composerLaunchChanged = !launchConfigNullableEqual(prefs.composerLaunch, prev.composerLaunch)
+
+  if (heightChanged) {
+    applyComposerHeight(prefs.composerHeight)
+  }
+  if (document.hidden) {
+    if (filterChanged) pendingHiddenRender.filter = true
+    if (composerLaunchChanged) pendingHiddenRender.composerLaunch = true
+    if (filterChanged || collapsedChanged) pendingHiddenRender.board = true
+    return
+  }
+  if (filterChanged) renderFilterSelect()
+  if (composerLaunchChanged) renderComposerLaunchBar()
+  if ((filterChanged || collapsedChanged) && !state.editingId) {
+    renderBoard()
+  }
+})
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) {
+    flushHiddenRendersIfVisible()
+  }
 })
 
 setupComposerResize()
