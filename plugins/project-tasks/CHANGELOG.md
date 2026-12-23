@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.2 (2026-12-23)
+
+### 问题修复
+- **修复 WSL 同名分支（如 `main`）工作区被误识别为 Windows 本地工作区的问题**：当 `workspace.readContext` 已返回明确的 `workspaceId`（如 WSL 项目的 `<repoId>::/home/...`）且宿主机 `workspace.list` 未包含该外部环境工作区时，避免按 `displayName` / `branch` 兜底误匹配到 Windows 本地的同名 `main` 工作区；仅在上下文缺少 `workspaceId` 且名称/分支在本地列表唯一命中时才使用名称回退，确保 WSL `main` 分支项目的当前上下文、环境探测与任务归属均准确路由到 WSL。
+
 ## 0.3.1 (2026-12-23)
 
 ### 问题修复

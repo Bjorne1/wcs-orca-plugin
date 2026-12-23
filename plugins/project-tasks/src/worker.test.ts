@@ -1322,3 +1322,84 @@ test('preserves terminal fallback confirmation when WSL local CLI bypass is unav
 
   await worker.deactivate()
 })
+
+test('does not match local Windows main-branch workspace when active WSL workspace is also on main', async () => {
+  setCliRunnerForTests(async (args) => {
+    if (args[0] === 'host' && args[1] === 'list') {
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: {
+            hosts: [
+              { kind: 'local', id: 'local', name: 'this machine' },
+              { kind: 'environment', id: 'wsl:ubuntu', name: 'Ubuntu (WSL)' }
+            ]
+          }
+        }),
+        stderr: ''
+      }
+    }
+    if (args[0] === 'worktree' && args[1] === 'show' && args.includes('wsl:ubuntu')) {
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: {
+            worktree: {
+              id: '116f311f::/home/wcs/projects/work-project/qf-diagno-pay',
+              path: '/home/wcs/projects/work-project/qf-diagno-pay',
+              identity: { key: 'wt2:local:7fcf758f-3db3-4347-a2e5-d686d8e62cd4' }
+            }
+          }
+        }),
+        stderr: ''
+      }
+    }
+    throw new Error(`Unexpected CLI args: ${args.join(' ')}`)
+  })
+
+  const host = mockHost({
+    results: {
+      'workspace.readContext': {
+        workspaceId: '116f311f::/home/wcs/projects/work-project/qf-diagno-pay',
+        branch: 'refs/heads/main',
+        displayName: 'main',
+        terminals: []
+      },
+      'workspace.list': {
+        workspaces: [
+          {
+            id: '7880dbdd::D:/wcs-personal-assistant',
+            kind: 'worktree',
+            name: 'main',
+            project: 'wcs-personal-assistant',
+            projectId: 'github:bjorne1/wcs-personal-assistant',
+            path: 'D:/wcs-personal-assistant',
+            branch: 'refs/heads/main',
+            hostId: 'local'
+          }
+        ],
+        truncated: false
+      },
+      'project.list': {
+        projects: [
+          {
+            id: 'github:bjorne1/wcs-personal-assistant',
+            name: 'wcs-personal-assistant',
+            kind: 'git',
+            hostId: 'local',
+            path: 'D:/wcs-personal-assistant'
+          }
+        ],
+        truncated: false
+      }
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+  const board = await worker.request('board.get')
+  assert.equal(board.context.workspacePath, '/home/wcs/projects/work-project/qf-diagno-pay')
+  assert.equal(board.context.projectId, '116f311f::/home/wcs/projects/work-project/qf-diagno-pay')
+  assert.equal(board.context.hostId, 'runtime:wsl%3Aubuntu')
+
+  await worker.deactivate()
+})

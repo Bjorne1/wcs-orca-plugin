@@ -194,6 +194,15 @@ async function resolveProjectsAndContext(orca: OrcaWorkerApi): Promise<{
   const rawExtractedPath = extractPathFromCompositeId(rawId)
   const rawBranch = normalizeBranch(rawContext.branch)
 
+  const nameMatches =
+    !rawId && rawContext.displayName
+      ? workspaces.filter((w) => {
+          if (w.name !== rawContext.displayName) return false
+          const wsBranch = normalizeBranch(w.branch)
+          return !rawBranch || !wsBranch || wsBranch === rawBranch
+        })
+      : []
+
   const matchedWs =
     (rawId ? workspaces.find((w) => w.id === rawId) : undefined) ??
     (rawBareId ? workspaces.find((w) => stripSelectorPrefix(w.id) === rawBareId) : undefined) ??
@@ -203,11 +212,7 @@ async function resolveProjectsAndContext(orca: OrcaWorkerApi): Promise<{
     (rawExtractedPath
       ? workspaces.find((w) => normalizePath(w.path) === normalizePath(rawExtractedPath))
       : undefined) ??
-    workspaces.find((w) => {
-      if (w.name !== rawContext.displayName) return false
-      const wsBranch = normalizeBranch(w.branch)
-      return !rawBranch || !wsBranch || wsBranch === rawBranch
-    })
+    (nameMatches.length === 1 ? nameMatches[0] : undefined)
 
   const resolvedPath = matchedWs?.path ?? rawExtractedPath ?? null
   let projectId: string | null = null
