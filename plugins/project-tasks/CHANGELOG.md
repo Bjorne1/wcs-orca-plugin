@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.1 (2026-12-23)
+
+### 问题修复
+- **修复 WSL 工作区启动 Antigravity 等非 Claude/Codex Agent 报 `this client can't show this agent's chats` 的问题**：当 Windows 端 `orca` CLI 通过 WSL WebSocket 启动注册 Agent Chat 被 Orca 拒绝时，自动改由 WSL 内部本地 CLI（`~/.orca/cli/bin/orca`）经 Unix socket 重试，直接打开真正的 Chat 会话。
+- **无法以 Chat 启动时的显式终端降级确认**：当目标环境或 Agent 仍不支持以 Chat 打开时，不再静默降级，而是弹出确认框展示具体原因并由用户明确确认后再以终端（Terminal）方式启动，启动成功 Toast 与任务元数据也会准确区分 Chat 与终端。
+
 ## 0.3.0 (2026-12-22)
 
 ### 新功能

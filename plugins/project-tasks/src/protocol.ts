@@ -91,6 +91,7 @@ declare module 'orca' {
         agent?: string
         model?: string
         effort?: string
+        surface?: 'chat' | 'terminal'
       }
       output: {
         ok: boolean
@@ -100,6 +101,8 @@ declare module 'orca' {
         surface?: string | null
         sessionId?: string | null
         error?: string
+        canFallbackToTerminal?: boolean
+        fallbackAgent?: string
       }
     }
     'archive.search': {

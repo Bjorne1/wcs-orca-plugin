@@ -167,6 +167,24 @@
 
       <main id="board" class="board" aria-live="polite"></main>
 
+      <div
+        id="confirm-dialog"
+        class="confirm-overlay hidden"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="confirm-dialog-title"
+      >
+        <div class="confirm-card">
+          <div id="confirm-dialog-title" class="confirm-title">改用终端启动任务？</div>
+          <p id="confirm-dialog-desc" class="confirm-desc"></p>
+          <div id="confirm-dialog-reason" class="confirm-reason hidden"></div>
+          <div class="confirm-actions">
+            <button id="confirm-cancel-btn" class="action-btn" type="button">取消</button>
+            <button id="confirm-ok-btn" class="primary-btn" type="button">在终端中启动</button>
+          </div>
+        </div>
+      </div>
+
       <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
     </div>
 

@@ -8,9 +8,17 @@ export interface CliExecResult {
   stderr: string
 }
 
+export type LaunchSurface = 'chat' | 'terminal'
+
+export interface CliRunOptions {
+  timeoutMs?: number
+  signal?: AbortSignal
+  wslDistro?: string
+}
+
 export type CliRunner = (
   args: readonly string[],
-  options?: { timeoutMs?: number; signal?: AbortSignal }
+  options?: CliRunOptions
 ) => Promise<CliExecResult>
 
 export interface LaunchChatInput {
@@ -20,6 +28,8 @@ export interface LaunchChatInput {
   environment?: string
   model?: string
   effort?: string
+  surface?: LaunchSurface
+  viaWslLocalCli?: boolean
   focus?: boolean
 }
 
@@ -28,6 +38,39 @@ export interface LaunchChatResult {
   surface: string | null
   sessionId: string | null
   error?: string
+  errorCode?: string | null
+}
+
+const WSL_ORCA_WRAPPER =
+  'if [ -x "$HOME/.orca/cli/bin/orca" ]; then exec "$HOME/.orca/cli/bin/orca" "$@"; ' +
+  'elif command -v orca >/dev/null 2>&1; then exec orca "$@"; ' +
+  'else echo "WSL 内未找到 orca CLI (~/.orca/cli/bin/orca)" >&2; exit 127; fi'
+
+export function wslDistroFromEnvironment(environment: string | null | undefined): string | null {
+  const trimmed = environment?.trim()
+  if (!trimmed) return null
+  if (!/^wsl:/i.test(trimmed)) return null
+  const distro = trimmed.slice(4).trim()
+  return distro || null
+}
+
+export function isClientCannotRenderChatError(
+  result: Pick<LaunchChatResult, 'error' | 'errorCode'>
+): boolean {
+  const msg = result.error ?? ''
+  return /can't show this agent'?s chats|client_cannot_render_chat/i.test(msg)
+}
+
+export function isChatSurfaceUnavailableError(
+  result: Pick<LaunchChatResult, 'error' | 'errorCode'>
+): boolean {
+  if (result.errorCode === 'agent_launch_surface_unavailable') {
+    return true
+  }
+  const msg = result.error ?? ''
+  return /can't open as a chat|start it in a terminal instead|agent_launch_surface_unavailable|--surface terminal/i.test(
+    msg
+  )
 }
 
 let cachedCandidateBinaries: string[] | null = null
@@ -119,6 +162,15 @@ function execBinary(
 }
 
 export const defaultCliRunner: CliRunner = async (args, options) => {
+  const wslDistro = options?.wslDistro?.trim()
+  if (wslDistro) {
+    return await execBinary(
+      'wsl.exe',
+      ['-d', wslDistro, '--exec', 'sh', '-c', WSL_ORCA_WRAPPER, 'orca-wsl-cli', ...args],
+      { timeoutMs: options?.timeoutMs, signal: options?.signal }
+    )
+  }
+
   if (resolvedBinary) {
     try {
       return await execBinary(resolvedBinary, args, options)
@@ -168,24 +220,45 @@ function parseJsonEnvelope(stdout: string, stderr?: string): Record<string, unkn
   }
 }
 
-function extractErrorMessage(err: unknown): string {
+function extractErrorDetail(err: unknown): { message: string; code: string | null } {
   if (err && typeof err === 'object') {
     const obj = err as { stdout?: string; stderr?: string; message?: string }
     if (typeof obj.stdout === 'string' && obj.stdout.trim().startsWith('{')) {
       try {
-        const parsed = JSON.parse(obj.stdout) as { error?: { message?: string } | string }
-        if (typeof parsed.error === 'string' && parsed.error.trim()) return parsed.error.trim()
-        if (parsed.error && typeof parsed.error === 'object' && typeof parsed.error.message === 'string') {
-          return parsed.error.message.trim()
+        const parsed = JSON.parse(obj.stdout) as {
+          error?: { code?: string; message?: string } | string
+        }
+        if (typeof parsed.error === 'string' && parsed.error.trim()) {
+          return { message: parsed.error.trim(), code: null }
+        }
+        if (parsed.error && typeof parsed.error === 'object') {
+          const code =
+            typeof parsed.error.code === 'string' && parsed.error.code.trim()
+              ? parsed.error.code.trim()
+              : null
+          if (typeof parsed.error.message === 'string' && parsed.error.message.trim()) {
+            return { message: parsed.error.message.trim(), code }
+          }
+          if (code) {
+            return { message: code, code }
+          }
         }
       } catch {
         // ignore
       }
     }
-    if (typeof obj.stderr === 'string' && obj.stderr.trim()) return obj.stderr.trim()
-    if (typeof obj.message === 'string' && obj.message.trim()) return obj.message.trim()
+    if (typeof obj.stderr === 'string' && obj.stderr.trim()) {
+      return { message: obj.stderr.trim(), code: null }
+    }
+    if (typeof obj.message === 'string' && obj.message.trim()) {
+      return { message: obj.message.trim(), code: null }
+    }
   }
-  return String(err)
+  return { message: String(err), code: null }
+}
+
+function extractErrorMessage(err: unknown): string {
+  return extractErrorDetail(err).message
 }
 
 export async function listInstalledAgents(
@@ -425,8 +498,10 @@ export async function launchAgentChat(
   options: { runner?: CliRunner; signal?: AbortSignal } = {}
 ): Promise<LaunchChatResult> {
   const runner = options.runner ?? defaultCliRunner
-  const args = ['agent', 'launch', '--agent', input.agent, '--surface', 'chat']
-  if (input.environment) {
+  const requestedSurface: LaunchSurface = input.surface ?? 'chat'
+  const wslDistro = input.viaWslLocalCli ? wslDistroFromEnvironment(input.environment) : null
+  const args = ['agent', 'launch', '--agent', input.agent, '--surface', requestedSurface]
+  if (input.environment && !wslDistro) {
     args.push('--environment', input.environment)
   }
   if (input.worktreeSelector) {
@@ -445,23 +520,36 @@ export async function launchAgentChat(
   args.push('--json')
 
   try {
-    const { stdout, stderr } = await runner(args, { timeoutMs: 45000, signal: options.signal })
+    const { stdout, stderr } = await runner(args, {
+      timeoutMs: 45000,
+      signal: options.signal,
+      ...(wslDistro ? { wslDistro } : {})
+    })
     const data = parseJsonEnvelope(stdout, stderr)
     if (data.ok === false) {
-      const errObj = data.error as { message?: string } | string | undefined
+      const errObj = data.error as { code?: string; message?: string } | string | undefined
+      const errorCode =
+        errObj && typeof errObj === 'object' && typeof errObj.code === 'string' && errObj.code.trim()
+          ? errObj.code.trim()
+          : null
       return {
         ok: false,
         surface: null,
         sessionId: null,
-        error: typeof errObj === 'string' ? errObj : errObj?.message || '启动 Agent 失败'
+        error: typeof errObj === 'string' ? errObj : errObj?.message || '启动 Agent 失败',
+        errorCode
       }
     }
     const result = (data.result ?? data) as Record<string, unknown>
-    const outcome = result.outcome && typeof result.outcome === 'object' ? (result.outcome as Record<string, unknown>) : null
-    const surface =
+    const outcome =
+      result.outcome && typeof result.outcome === 'object'
+        ? (result.outcome as Record<string, unknown>)
+        : null
+    const rawSurface =
       (typeof outcome?.kind === 'string' && outcome.kind) ||
       (typeof result.surface === 'string' && result.surface) ||
-      'chat'
+      requestedSurface
+    const surface = rawSurface === 'structured' ? 'chat' : rawSurface
     const sessionId =
       (typeof outcome?.sessionId === 'string' && outcome.sessionId) ||
       (typeof result.sessionId === 'string' && result.sessionId) ||
@@ -473,11 +561,13 @@ export async function launchAgentChat(
       sessionId
     }
   } catch (err) {
+    const detail = extractErrorDetail(err)
     return {
       ok: false,
       surface: null,
       sessionId: null,
-      error: extractErrorMessage(err)
+      error: detail.message,
+      errorCode: detail.code
     }
   }
 }

@@ -3,13 +3,18 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import {
   defaultCliRunner,
   getActiveWorktree,
+  isChatSurfaceUnavailableError,
+  isClientCannotRenderChatError,
   launchAgentChat,
   listAgentModels,
   listEnvironments,
   listInstalledAgents,
   showWorktreeInEnvironment,
+  wslDistroFromEnvironment,
   type ActiveWorktreeInfo,
   type CliRunner,
+  type LaunchChatResult,
+  type LaunchSurface,
   type ResolvedWorktreeAddress
 } from './orca-cli'
 import {
@@ -1409,18 +1414,62 @@ export default function activate(orca: OrcaWorkerApi): void {
         error: '当前没有聚焦的工作区，请先点选一个项目工作区后再启动，或直接点击「复制」。'
       }
     }
-    let launched = await launchAgentChat(
-      {
-        agent,
-        prompt,
-        worktreeSelector,
-        environment,
-        model: model || undefined,
-        effort: model && effort ? effort : undefined,
-        focus: true
-      },
-      { runner: cliRunner, signal }
-    )
+    const requestedSurface: LaunchSurface = input.surface === 'terminal' ? 'terminal' : 'chat'
+
+    const runLaunch = async (
+      targetEnv: string | undefined,
+      targetSelector: string
+    ): Promise<LaunchChatResult> => {
+      const primary = await launchAgentChat(
+        {
+          agent,
+          prompt,
+          worktreeSelector: targetSelector,
+          environment: targetEnv,
+          model: model || undefined,
+          effort: model && effort ? effort : undefined,
+          surface: requestedSurface,
+          focus: true
+        },
+        { runner: cliRunner, signal }
+      )
+      if (primary.ok || requestedSurface !== 'chat' || !isClientCannotRenderChatError(primary)) {
+        return primary
+      }
+
+      // Work around Orca CLI omitting registered-agent chat capabilities on paired/WSL WebSocket
+      // `agent.launch` calls: invoke the WSL distro's own local CLI over its Unix socket instead.
+      const wslDistro = wslDistroFromEnvironment(targetEnv)
+      if (!wslDistro) {
+        return primary
+      }
+      orca.log(
+        `tasks.launch: chat refused over ${targetEnv} for ${agent} (${primary.error ?? 'unknown'}), retrying via WSL local CLI (distro=${wslDistro})`
+      )
+      const viaWsl = await launchAgentChat(
+        {
+          agent,
+          prompt,
+          worktreeSelector: targetSelector,
+          environment: targetEnv,
+          viaWslLocalCli: true,
+          model: model || undefined,
+          effort: model && effort ? effort : undefined,
+          surface: 'chat',
+          focus: true
+        },
+        { runner: cliRunner, signal }
+      )
+      if (viaWsl.ok) {
+        return viaWsl
+      }
+      orca.log(
+        `tasks.launch: WSL local CLI chat retry failed (${agent}, distro=${wslDistro}): ${viaWsl.error ?? 'unknown error'}`
+      )
+      return isChatSurfaceUnavailableError(viaWsl) ? viaWsl : primary
+    }
+
+    let launched = await runLaunch(environment, worktreeSelector)
 
     if (
       !launched.ok &&
@@ -1433,18 +1482,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         orca.log(
           `tasks.launch: selector_not_found for ${worktreeSelector}, retrying with ${pathSelector}`
         )
-        launched = await launchAgentChat(
-          {
-            agent,
-            prompt,
-            worktreeSelector: pathSelector,
-            environment,
-            model: model || undefined,
-            effort: model && effort ? effort : undefined,
-            focus: true
-          },
-          { runner: cliRunner, signal }
-        )
+        launched = await runLaunch(environment, pathSelector)
       }
     }
 
@@ -1459,28 +1497,29 @@ export default function activate(orca: OrcaWorkerApi): void {
         )
         environment = reprobed.environment
         worktreeSelector = reprobed.worktreeSelector
-        launched = await launchAgentChat(
-          {
-            agent,
-            prompt,
-            worktreeSelector,
-            environment,
-            model: model || undefined,
-            effort: model && effort ? effort : undefined,
-            focus: true
-          },
-          { runner: cliRunner, signal }
-        )
+        launched = await runLaunch(environment, worktreeSelector)
       }
     }
 
     if (!launched.ok) {
       orca.log(
-        `tasks.launch failed (${agent}, env=${environment ?? 'local'}, wt=${worktreeSelector}): ${launched.error ?? 'unknown error'}`
+        `tasks.launch failed (${agent}, surface=${requestedSurface}, env=${environment ?? 'local'}, wt=${worktreeSelector}): ${launched.error ?? 'unknown error'}`
       )
+      if (requestedSurface === 'chat' && isChatSurfaceUnavailableError(launched)) {
+        return {
+          ok: false,
+          error: launched.error || '当前无法以 Chat 方式启动该 Agent，可改为在终端中启动。',
+          canFallbackToTerminal: true,
+          fallbackAgent: agent
+        }
+      }
       return {
         ok: false,
-        error: launched.error || '启动 Chat 失败，可直接点击「复制」手动粘贴发送。'
+        error:
+          launched.error ||
+          (requestedSurface === 'terminal'
+            ? '启动终端失败，可直接点击「复制」手动粘贴发送。'
+            : '启动 Chat 失败，可直接点击「复制」手动粘贴发送。')
       }
     }
 

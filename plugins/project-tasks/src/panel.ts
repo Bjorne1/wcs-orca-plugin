@@ -166,6 +166,12 @@ const elComposerLaunchReset = document.getElementById('composer-launch-reset') a
 const elComposerHint = document.getElementById('composer-hint') as HTMLSpanElement
 const elComposerSubmit = document.getElementById('composer-submit') as HTMLButtonElement
 const elBoard = document.getElementById('board') as HTMLElement
+const elConfirmDialog = document.getElementById('confirm-dialog') as HTMLElement
+const elConfirmTitle = document.getElementById('confirm-dialog-title') as HTMLElement
+const elConfirmDesc = document.getElementById('confirm-dialog-desc') as HTMLElement
+const elConfirmReason = document.getElementById('confirm-dialog-reason') as HTMLElement
+const elConfirmCancelBtn = document.getElementById('confirm-cancel-btn') as HTMLButtonElement
+const elConfirmOkBtn = document.getElementById('confirm-ok-btn') as HTMLButtonElement
 const elToast = document.getElementById('toast') as HTMLElement
 
 let toastTimer: number | null = null
@@ -176,6 +182,7 @@ let archiveSearchTimer: number | null = null
 let archiveSearchSeq = 0
 let lastAppliedComposerHeight = DEFAULT_COMPOSER_HEIGHT
 let activeDropIndicator: { el: HTMLElement; cls: string } | null = null
+let pendingConfirmResolve: ((confirmed: boolean) => void) | null = null
 
 const pendingHiddenRender = {
   all: false,
@@ -195,6 +202,37 @@ function showToast(message: string, isError = false): void {
     elToast.classList.add('hidden')
     toastTimer = null
   }, isError ? 4200 : 2200)
+}
+
+function closeConfirmDialog(confirmed: boolean): void {
+  const resolver = pendingConfirmResolve
+  pendingConfirmResolve = null
+  elConfirmDialog.classList.add('hidden')
+  resolver?.(confirmed)
+}
+
+function askTerminalFallbackConfirm(agentLabel: string, reason: string): Promise<boolean> {
+  if (pendingConfirmResolve) {
+    closeConfirmDialog(false)
+  }
+  elConfirmTitle.textContent = `无法以 Chat 启动 ${agentLabel}`
+  elConfirmDesc.textContent =
+    '当前环境无法以 Chat 打开此任务。确认后将在当前工作区的新终端（Terminal）中启动并发送提示词。'
+  const trimmedReason = reason.trim()
+  if (trimmedReason) {
+    elConfirmReason.textContent = trimmedReason
+    elConfirmReason.classList.remove('hidden')
+  } else {
+    elConfirmReason.textContent = ''
+    elConfirmReason.classList.add('hidden')
+  }
+  elConfirmDialog.classList.remove('hidden')
+  queueMicrotask(() => {
+    elConfirmOkBtn.focus()
+  })
+  return new Promise<boolean>((resolve) => {
+    pendingConfirmResolve = resolve
+  })
 }
 
 function activeProjectIdOrInbox(): string {
@@ -1397,7 +1435,10 @@ function buildCard(task: TaskItem, index: number): HTMLElement {
     const launchPill = document.createElement('span')
     launchPill.className = 'meta-pill accent'
     launchPill.textContent = summary.text
-    launchPill.title = summary.tooltip
+    launchPill.title =
+      task.lastLaunch.surface === 'terminal'
+        ? `${summary.tooltip}\n启动方式: 终端 (Terminal)`
+        : summary.tooltip
     metaPills.push(launchPill)
   } else if (task.launchConfig) {
     const eff = resolveEffectiveLaunchConfig(task.launchConfig, state.launchDefaults)
@@ -2193,14 +2234,26 @@ async function handleCopyTask(task: TaskItem): Promise<void> {
   }, 1600)
 }
 
-async function launchTask(task: TaskItem): Promise<void> {
+async function launchTask(task: TaskItem, surface?: 'chat' | 'terminal'): Promise<void> {
   if (state.launchingIds.has(task.id)) return
   state.launchingIds.add(task.id)
   updateCardLaunchingButton(task.id, true)
   let succeeded = false
+  let fallbackPrompt: { agentLabel: string; reason: string } | null = null
   try {
-    const res = await orca.plugin.request('tasks.launch', { id: task.id }, { timeoutMs: 60000 })
+    const payload: { id: string; surface?: 'chat' | 'terminal' } = { id: task.id }
+    if (surface) payload.surface = surface
+    const res = await orca.plugin.request('tasks.launch', payload, { timeoutMs: 60000 })
     if (!res.ok) {
+      if (surface !== 'terminal' && res.canFallbackToTerminal) {
+        const eff = resolveEffectiveLaunchConfig(task.launchConfig, state.launchDefaults)
+        const agentId = res.fallbackAgent || eff.agent || ''
+        fallbackPrompt = {
+          agentLabel: agentId ? shortAgentName(agentId) : 'Agent',
+          reason: res.error || ''
+        }
+        return
+      }
       showToast(res.error || '启动失败，可点「复制」手动发送', true)
       return
     }
@@ -2222,13 +2275,28 @@ async function launchTask(task: TaskItem): Promise<void> {
     const agentLabel = res.task?.lastLaunch?.agent
       ? shortAgentName(res.task.lastLaunch.agent)
       : 'Agent'
-    showToast(`已在当前工作区启动 ${agentLabel} Chat`)
+    const launchedSurface = res.surface ?? res.task?.lastLaunch?.surface ?? surface ?? 'chat'
+    showToast(
+      launchedSurface === 'terminal'
+        ? `已在当前工作区终端启动 ${agentLabel}`
+        : `已在当前工作区启动 ${agentLabel} Chat`
+    )
   } catch (err) {
     showToast(err instanceof Error ? err.message : '启动失败，可点「复制」手动发送', true)
   } finally {
     state.launchingIds.delete(task.id)
     if (!succeeded) {
       updateCardLaunchingButton(task.id, false)
+    }
+  }
+
+  if (fallbackPrompt) {
+    const confirmed = await askTerminalFallbackConfirm(
+      fallbackPrompt.agentLabel,
+      fallbackPrompt.reason
+    )
+    if (confirmed) {
+      await launchTask(task, 'terminal')
     }
   }
 }
@@ -2519,6 +2587,27 @@ orca.plugin.on('uiPrefs.changed', (prefs) => {
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) {
     flushHiddenRendersIfVisible()
+  }
+})
+
+elConfirmCancelBtn.addEventListener('click', () => {
+  closeConfirmDialog(false)
+})
+
+elConfirmOkBtn.addEventListener('click', () => {
+  closeConfirmDialog(true)
+})
+
+elConfirmDialog.addEventListener('click', (e) => {
+  if (e.target === elConfirmDialog) {
+    closeConfirmDialog(false)
+  }
+})
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && pendingConfirmResolve) {
+    e.preventDefault()
+    closeConfirmDialog(false)
   }
 })
 

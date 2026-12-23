@@ -1074,3 +1074,251 @@ test('short-circuits external environment probes on first hit and aborts slower 
 
   await worker.deactivate()
 })
+
+test('retries WSL chat launch via WSL local CLI when paired WebSocket refuses registered-agent chat', async () => {
+  const launchAttempts: { args: string[]; wslDistro?: string }[] = []
+
+  setCliRunnerForTests(async (args, options) => {
+    if (args[0] === 'agent' && args[1] === 'launch') {
+      launchAttempts.push({ args: [...args], wslDistro: options?.wslDistro })
+      if (!options?.wslDistro) {
+        return {
+          stdout: JSON.stringify({
+            ok: false,
+            error: {
+              code: 'agent_launch_surface_unavailable',
+              message:
+                "Antigravity can't open as a chat here because this client can't show this agent's chats. Start it in a terminal instead."
+            }
+          }),
+          stderr: ''
+        }
+      }
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: {
+            outcome: { kind: 'structured', sessionId: 'sess-agy-wsl-chat' }
+          }
+        }),
+        stderr: ''
+      }
+    }
+    throw new Error(`Unexpected CLI args: ${args.join(' ')}`)
+  })
+
+  const host = mockHost({
+    results: {
+      'workspace.readContext': {
+        workspaceId: 'runtime:wsl%3Aubuntu::wt2:local:agy-wsl-1',
+        branch: 'main',
+        displayName: 'main',
+        terminals: []
+      },
+      'workspace.list': {
+        workspaces: [
+          {
+            id: 'runtime:wsl%3Aubuntu::wt2:local:agy-wsl-1',
+            kind: 'worktree',
+            name: 'main',
+            project: 'wsl-app',
+            projectId: 'proj-wsl',
+            path: '/home/wcs/wsl-app',
+            branch: 'main',
+            hostId: 'runtime:wsl%3Aubuntu'
+          }
+        ],
+        truncated: false
+      },
+      'project.list': {
+        projects: [
+          {
+            id: 'proj-wsl',
+            name: 'wsl-app',
+            kind: 'git',
+            hostId: 'runtime:wsl%3Aubuntu',
+            path: '/home/wcs/wsl-app'
+          }
+        ],
+        truncated: false
+      }
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+  const created = await worker.request('tasks.create', {
+    projectId: 'proj-wsl',
+    prompt: '在 WSL 用 Antigravity Chat 排查问题',
+    launchConfig: { agent: 'antigravity', model: 'gemini-4-neon', effort: 'high' }
+  })
+
+  const launched = await worker.request('tasks.launch', { id: created.task.id })
+  assert.equal(launched.ok, true)
+  assert.equal(launched.surface, 'chat')
+  assert.equal(launched.sessionId, 'sess-agy-wsl-chat')
+  assert.equal(launched.task?.status, 'doing')
+  assert.equal(launched.task?.lastLaunch?.surface, 'chat')
+
+  assert.equal(launchAttempts.length, 2)
+  assert.equal(launchAttempts[0]?.wslDistro, undefined)
+  assert.equal(
+    launchAttempts[0]?.args[launchAttempts[0].args.indexOf('--environment') + 1],
+    'wsl:ubuntu'
+  )
+  assert.equal(launchAttempts[1]?.wslDistro, 'ubuntu')
+  assert.ok(!launchAttempts[1]?.args.includes('--environment'))
+  assert.equal(
+    launchAttempts[1]?.args[launchAttempts[1].args.indexOf('--surface') + 1],
+    'chat'
+  )
+  assert.equal(
+    launchAttempts[1]?.args[launchAttempts[1].args.indexOf('--agent') + 1],
+    'antigravity'
+  )
+
+  await worker.deactivate()
+})
+
+test('signals terminal fallback confirmation when chat is unavailable and launches terminal after explicit confirmation', async () => {
+  const launchAttempts: { args: string[]; wslDistro?: string }[] = []
+
+  setCliRunnerForTests(async (args, options) => {
+    if (args[0] === 'agent' && args[1] === 'launch') {
+      launchAttempts.push({ args: [...args], wslDistro: options?.wslDistro })
+      const surface = args[args.indexOf('--surface') + 1]
+      if (surface === 'chat') {
+        return {
+          stdout: JSON.stringify({
+            ok: false,
+            error: {
+              code: 'agent_launch_surface_unavailable',
+              message:
+                "Antigravity can't open as a chat here because this client can't show this agent's chats. Start it in a terminal instead."
+            }
+          }),
+          stderr: ''
+        }
+      }
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: {
+            outcome: { kind: 'terminal', handle: 'term-42' }
+          }
+        }),
+        stderr: ''
+      }
+    }
+    throw new Error(`Unexpected CLI args: ${args.join(' ')}`)
+  })
+
+  const host = createMockHost()
+  const worker = await mountWorker(main, { host })
+  const created = await worker.request('tasks.create', {
+    projectId: 'proj-demo',
+    prompt: '先尝试 Chat，失败后再由用户确认降级终端',
+    launchConfig: { agent: 'antigravity', model: 'gemini-4-neon', effort: 'medium' }
+  })
+
+  // Step 1: chat launch fails and asks for explicit terminal fallback confirmation (task stays todo)
+  const first = await worker.request('tasks.launch', { id: created.task.id })
+  assert.equal(first.ok, false)
+  assert.equal(first.canFallbackToTerminal, true)
+  assert.equal(first.fallbackAgent, 'antigravity')
+  assert.equal(launchAttempts.length, 1)
+
+  const boardAfterRefusal = await worker.request('board.get')
+  assert.equal(boardAfterRefusal.tasks.find((t) => t.id === created.task.id)?.status, 'todo')
+
+  // Step 2: after user confirms, launch explicitly with surface='terminal'
+  const second = await worker.request('tasks.launch', {
+    id: created.task.id,
+    surface: 'terminal'
+  })
+  assert.equal(second.ok, true)
+  assert.equal(second.surface, 'terminal')
+  assert.equal(second.task?.status, 'doing')
+  assert.equal(second.task?.lastLaunch?.surface, 'terminal')
+  assert.equal(launchAttempts.length, 2)
+  assert.equal(
+    launchAttempts[1]?.args[launchAttempts[1].args.indexOf('--surface') + 1],
+    'terminal'
+  )
+
+  await worker.deactivate()
+})
+
+test('preserves terminal fallback confirmation when WSL local CLI bypass is unavailable', async () => {
+  setCliRunnerForTests(async (args, options) => {
+    if (args[0] === 'agent' && args[1] === 'launch') {
+      if (!options?.wslDistro) {
+        return {
+          stdout: JSON.stringify({
+            ok: false,
+            error: {
+              code: 'agent_launch_surface_unavailable',
+              message:
+                "Antigravity can't open as a chat here because this client can't show this agent's chats. Start it in a terminal instead."
+            }
+          }),
+          stderr: ''
+        }
+      }
+      throw Object.assign(new Error('WSL 内未找到 orca CLI'), { stderr: 'WSL 内未找到 orca CLI' })
+    }
+    throw new Error(`Unexpected CLI args: ${args.join(' ')}`)
+  })
+
+  const host = mockHost({
+    results: {
+      'workspace.readContext': {
+        workspaceId: 'runtime:wsl%3Aubuntu::wt2:local:agy-wsl-2',
+        branch: 'main',
+        displayName: 'main',
+        terminals: []
+      },
+      'workspace.list': {
+        workspaces: [
+          {
+            id: 'runtime:wsl%3Aubuntu::wt2:local:agy-wsl-2',
+            kind: 'worktree',
+            name: 'main',
+            project: 'wsl-app',
+            projectId: 'proj-wsl',
+            path: '/home/wcs/wsl-app',
+            branch: 'main',
+            hostId: 'runtime:wsl%3Aubuntu'
+          }
+        ],
+        truncated: false
+      },
+      'project.list': {
+        projects: [
+          {
+            id: 'proj-wsl',
+            name: 'wsl-app',
+            kind: 'git',
+            hostId: 'runtime:wsl%3Aubuntu',
+            path: '/home/wcs/wsl-app'
+          }
+        ],
+        truncated: false
+      }
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+  const created = await worker.request('tasks.create', {
+    projectId: 'proj-wsl',
+    prompt: 'WSL 本地 CLI 缺失时保留终端降级确认',
+    launchConfig: { agent: 'antigravity', model: '', effort: '' }
+  })
+
+  const launched = await worker.request('tasks.launch', { id: created.task.id })
+  assert.equal(launched.ok, false)
+  assert.equal(launched.canFallbackToTerminal, true)
+  assert.equal(launched.fallbackAgent, 'antigravity')
+  assert.match(launched.error ?? '', /can't show this agent's chats/i)
+
+  await worker.deactivate()
+})
