@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.3 (2026-12-28)
+
+### 问题修复
+- **修复任务标记完成 / 更新 / 排序时偶发报错 `tasks.update answered with a non-JSON value`**：移除 `tasks.update`、`tasks.reorder`、`tasks.launch` 返回对象中值为 `undefined` 的可选属性（如未触发自动归档时的 `archivedCount` 与非完成更新时的 `archiveSummary`），确保所有 Worker RPC 返回值严格满足 Orca `JsonValue` 规范。
+
 ## 0.3.2 (2026-12-23)
 
 ### 问题修复

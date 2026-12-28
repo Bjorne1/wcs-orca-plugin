@@ -1105,8 +1105,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         task: updated.task,
         tasks: finalTasks,
         revision: boardRevision,
-        archivedCount: archivedCount > 0 ? archivedCount : undefined,
-        archiveSummary
+        ...(archivedCount > 0 ? { archivedCount } : {}),
+        ...(archiveSummary ? { archiveSummary } : {})
       }
     })
   )
@@ -1142,8 +1142,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         task: reordered.task,
         tasks: finalTasks,
         revision: boardRevision,
-        archivedCount: archivedCount > 0 ? archivedCount : undefined,
-        archiveSummary
+        ...(archivedCount > 0 ? { archivedCount } : {}),
+        ...(archiveSummary ? { archiveSummary } : {})
       }
     })
   )
@@ -1551,8 +1551,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
     return {
       ok: true,
-      task: saved?.task,
-      tasks: saved?.tasks,
+      ...(saved ? { task: saved.task, tasks: saved.tasks } : {}),
       revision: boardRevision,
       surface: launched.surface,
       sessionId: launched.sessionId

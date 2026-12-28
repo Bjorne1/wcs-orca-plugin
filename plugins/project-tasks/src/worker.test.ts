@@ -1403,3 +1403,65 @@ test('does not match local Windows main-branch workspace when active WSL workspa
 
   await worker.deactivate()
 })
+
+function assertStrictJsonValue(value: unknown, path = '$'): void {
+  if (
+    value === null ||
+    typeof value === 'string' ||
+    typeof value === 'boolean' ||
+    (typeof value === 'number' && Number.isFinite(value))
+  ) {
+    return
+  }
+  if (Array.isArray(value)) {
+    value.forEach((item, index) => assertStrictJsonValue(item, `${path}[${index}]`))
+    return
+  }
+  if (typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype) {
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      assert.notEqual(entry, undefined, `Expected strict JSON value without undefined at ${path}.${key}`)
+      assertStrictJsonValue(entry, `${path}.${key}`)
+    }
+    return
+  }
+  assert.fail(`Expected strict JSON value at ${path}, got ${typeof value}`)
+}
+
+test('returns strict JSON values without undefined properties for tasks.update and tasks.reorder', async () => {
+  const host = createMockHost()
+  const worker = await mountWorker(main, { host })
+
+  const created = await worker.request('tasks.create', {
+    projectId: 'proj-demo',
+    title: '校验 JSON 返回值',
+    prompt: '确保 RPC 返回不包含 undefined 属性'
+  })
+  assertStrictJsonValue(created, 'tasks.create')
+
+  const pinned = await worker.request('tasks.update', {
+    id: created.task.id,
+    pinned: true
+  })
+  assertStrictJsonValue(pinned, 'tasks.update(pin)')
+  assert.equal('archivedCount' in pinned, false)
+  assert.equal('archiveSummary' in pinned, false)
+
+  const done = await worker.request('tasks.update', {
+    id: created.task.id,
+    status: 'done'
+  })
+  assertStrictJsonValue(done, 'tasks.update(done)')
+  assert.equal('archivedCount' in done, false)
+  assert.ok(done.archiveSummary)
+
+  const reordered = await worker.request('tasks.reorder', {
+    id: created.task.id,
+    targetStatus: 'done',
+    targetIndex: 0
+  })
+  assertStrictJsonValue(reordered, 'tasks.reorder(done)')
+  assert.equal('archivedCount' in reordered, false)
+  assert.ok(reordered.archiveSummary)
+
+  await worker.deactivate()
+})
