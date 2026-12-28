@@ -17,6 +17,38 @@
       ],
       "releases": [
         {
+          "version": "0.3.3",
+          "commit": "37a09f016244b2f1cbf2b8fcb718741a70154483",
+          "contentHash": "264344201e2b07c995ee6272b7d6e9834974be0e36c042229dde79b223a1733d",
+          "execution": "trusted-worker",
+          "minimumOrca": "1.4.291",
+          "name": "Project Tasks",
+          "license": "MIT",
+          "repository": "https://github.com/Bjorne1/wcs-orca-plugin",
+          "contributes": [
+            {
+              "kind": "panels",
+              "name": "任务看板"
+            },
+            {
+              "kind": "events",
+              "name": "workspace.changed"
+            },
+            {
+              "kind": "events",
+              "name": "workspace.created"
+            },
+            {
+              "kind": "events",
+              "name": "workspace.removed"
+            }
+          ],
+          "capabilities": [
+            "storage:own",
+            "workspace:read"
+          ]
+        },
+        {
           "version": "0.3.2",
           "commit": "f1a3320c8432bc594e723c3afc9f4cfffde595b9",
           "contentHash": "a9e4d6a7567ff2c5dfc89ba3252d3b9ad78b8e8dba565d6705eb907893386de7",
